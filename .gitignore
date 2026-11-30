@@ -1,0 +1,19 @@
+node_modules/
+.DS_Store
+*.log
+*.pid
+__pycache__/
+*.pyc
+.venv/
+tmp/
+*.tgz
+
+# 敏感 / 本地
+.env
+.env.*
+.credentials.yaml
+credentials.json
+id_rsa
+id_ed25519
+*.pem
+*.key

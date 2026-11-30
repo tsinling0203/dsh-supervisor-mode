@@ -1,0 +1,2748 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""sw — Supervisor/Worker 派发·监督·验收 CLI（给 dsh 用的 worker 模式）
+
+映射图中的节点：
+    主会话                -> owner（默认取 $DSH_SESSION_ID）
+    后台 bash 调用启动器   -> `sw dispatch`（detached 启动 `sw _run`，再起 dsh headless）
+    dsh job Registry      -> $SW_HOME/registry.jsonl + $SW_HOME/jobs/<job>/meta.json
+    独立 dsh headless 进程 -> `dsh --profile headless --json ...`
+    JSON 输出与会话日志    -> jobs/<job>/r<N>/events.jsonl + dsh 自己的 session 日志
+    进程结束 -> settled   -> watcher 写 settle 事件 + notices/<owner>.jsonl
+    tool-jobs 完成通知     -> `sw inbox` / `sw wait`
+    验收失败用 session ID 续跑 -> `sw continue <job> "<修正要求>"`
+    复跑测试、检查产物     -> `sw verify`（gate）
+    主会话：空闲 followup / 忙碌 inject -> `sw suggest <job>` 给出两种投递模板
+
+只用标准库。所有路径可用 --home 或 $SW_HOME 覆盖。
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_HOME = (Path.home() / ".dsh" / "workers")
+STATES = ("queued", "running", "settled", "verified", "canceled")
+
+
+# ---------------------------------------------------------------- 基础工具
+
+def now() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def home(args) -> Path:
+    h = Path(getattr(args, "home", None) or os.environ.get("SW_HOME") or DEFAULT_HOME).expanduser()
+    h.mkdir(parents=True, exist_ok=True)
+    (h / "jobs").mkdir(exist_ok=True)
+    (h / "notices").mkdir(exist_ok=True)
+    return h
+
+
+def job_dir(h: Path, job: str) -> Path:
+    d = h / "jobs" / job
+    if not d.is_dir():
+        die(f"no such job: {job}")
+    return d
+
+
+def load_meta(d: Path) -> dict:
+    p = d / "meta.json"
+    if not p.exists():
+        die(f"broken job dir (no meta.json): {d}")
+    return json.loads(p.read_text("utf-8"))
+
+
+def save_meta(d: Path, meta: dict) -> None:
+    meta["updated"] = now()
+    tmp = d / "meta.json.tmp"
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(d / "meta.json")
+
+
+def append_jsonl(p: Path, obj: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        f.flush()
+
+
+def read_jsonl(p: Path) -> list[dict]:
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return out
+
+
+def registry(h: Path, event: str, meta: dict, **extra) -> None:
+    row = {"ts": now(), "event": event, "job": meta.get("job"), "owner": meta.get("owner"),
+           "state": meta.get("state"), "outcome": meta.get("outcome")}
+    row.update(extra)
+    append_jsonl(h / "registry.jsonl", row)
+
+
+def die(msg: str, code: int = 2):
+    print(f"sw: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+html_escape = html.escape
+
+
+def brief(s: str | None, n: int = 240) -> str:
+    if not s:
+        return ""
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ---------------------------------------------------------------- 凭据与启动环境
+
+CRED_FILE = Path.home() / ".dsh" / ".credentials.yaml"
+KEY_LINE = re.compile(r"^\s{2,}([A-Z][A-Z0-9_]*):\s*(\S+)\s*$")
+
+
+def credential_refs() -> dict[str, str]:
+    """从 ~/.dsh/.credentials.yaml 的 refs 段读明文 key（缺失返回空）。"""
+    out: dict[str, str] = {}
+    if not CRED_FILE.exists():
+        return out
+    for line in CRED_FILE.read_text("utf-8", errors="replace").splitlines():
+        m = KEY_LINE.match(line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+ENV_LINE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    """读 KEY=VALUE 形式的 env 文件（codex 的代理设置放 ~/.codex/.env）。"""
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = ENV_LINE.match(line)
+            if m:
+                out[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return out
+
+
+def agent_env(meta: dict) -> dict[str, str]:
+    """子进程环境：sw 的凭据 + PWD + 引擎专属 env（codex 走 ~/.codex/.env 的代理）。"""
+    env = launch_env()
+    env["PWD"] = meta["cwd"]
+    if agent_of(meta) == "codex":
+        env.update(load_env_file(Path.home() / ".codex" / ".env"))
+    return env
+
+
+def launch_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for k, v in credential_refs().items():
+        env.setdefault(k, v)  # 已 export 的优先
+    # worker 进程不要继承主会话的“我就是一个会话”的标记
+    env.pop("DSH_SESSION_ID", None)
+    env["SW_WORKER"] = "1"
+    return env
+
+
+def worker_defaults(h: Path, agent: str | None = None) -> dict:
+    """config.json 的 worker 段：全局默认 + 按引擎覆盖（worker.codex.model 等）。"""
+    out = {"agent": "dsh", "model": None, "effort": None, "sandbox": None,
+           "patch": None, "agentName": None}
+    cfg = h / "config.json"
+    if cfg.exists():
+        try:
+            w = (json.loads(cfg.read_text("utf-8")).get("worker") or {})
+            for k in out:
+                if isinstance(w.get(k), str):
+                    out[k] = w[k]
+            if agent and isinstance(w.get(agent), dict):
+                for k in out:
+                    v = w[agent].get(k)
+                    if isinstance(v, str):
+                        out[k] = v
+        except Exception:
+            pass
+    return out
+
+
+def update_config(h: Path, dotted: str, value) -> dict:
+    cfgp = h / "config.json"
+    data = {}
+    if cfgp.exists():
+        try:
+            data = json.loads(cfgp.read_text("utf-8"))
+        except Exception:
+            data = {}
+    keys = dotted.split(".")
+    cur = data
+    for k in keys[:-1]:
+        cur = cur.setdefault(k, {})
+    if value is None:
+        cur.pop(keys[-1], None)
+    else:
+        cur[keys[-1]] = value
+    cfgp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    return data
+
+
+def default_patch(h: Path) -> str | None:
+    """优先 config.json 的 workerPatch，其次沿用历史 ~/.dsh/worker-dsf-high.yml。"""
+    cfg = h / "config.json"
+    if cfg.exists():
+        try:
+            p = json.loads(cfg.read_text("utf-8")).get("workerPatch")
+            if p and Path(p).expanduser().exists():
+                return str(Path(p).expanduser())
+        except Exception:
+            pass
+    legacy = Path.home() / ".dsh" / "worker-dsf-high.yml"
+    if legacy.exists():
+        return str(legacy)
+    return None
+
+
+# ---------------------------------------------------------------- dispatch
+
+def new_job_id() -> str:
+    return f"w-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+
+
+def cmd_dispatch(a) -> int:
+    h = home(a)
+    a.mode = "dispatch"
+    job, d, meta = _prepare_job(a, h)
+    spawn_round(a, h, d, meta, task=a.task, kind="dispatch")
+    ensure_patrol(h)
+    print(json.dumps({"job": job, "mode": "detached", "owner": meta["owner"],
+                      "target": meta["target"], "state": "running", "dir": str(d),
+                      "follow": f"sw wait {job}",
+                      "wake": f"run_in_background: sw wait {job} --timeout 3600   # 唯一的完工唤醒通道",
+                      "warning": "detached：不在 dsh Jobs 面板、完成不会通知；必须挂 wake 或改用 sw run",
+                      "notify": f"sw inbox --owner {meta['owner']}"}, ensure_ascii=False))
+    return 0
+
+
+
+# ---------------------------------------------------------------- run（由 dsh job 托管，前台阻塞）
+
+def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
+    job = a.job or new_job_id()
+    d = h / "jobs" / job
+    if d.exists():
+        die(f"job already exists: {job}")
+    d.mkdir(parents=True)
+    cwd = Path(a.cwd or os.getcwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        die(f"cwd not a directory: {cwd}")
+    cfg_all = {}
+    try:
+        cfg_all = json.loads((h / "config.json").read_text("utf-8")) or {}
+    except Exception:
+        cfg_all = {}
+    auto = bool((cfg_all.get("worker") or {}).get("autoTier", True))
+    tier = tier_reason = None
+    explicit = (getattr(a, "agent", None) or getattr(a, "patch", None)
+                or getattr(a, "provider", None))
+    if auto and not explicit:
+        tier, auto_agent, auto_patch = auto_tier(a.task)
+        a.agent = auto_agent
+        a.patch = resolve_patch(h, auto_patch) if auto_patch else None
+        tier_reason = "auto"
+    prov = getattr(a, "provider", None) or (cfg_all.get("worker") or {}).get("provider")
+    want_model = getattr(a, "model", None)
+    want_effort = getattr(a, "effort", None)
+    if not getattr(a, "patch", None) and prov and prov in PROVIDERS:
+        spec = PROVIDERS[prov]
+        if spec["agent"] == "codex":
+            a.agent = "codex"
+        else:
+            a.agent = "dsh"
+            a.patch = write_provider_overlay(d, prov, model=want_model, effort=want_effort)
+        tier_reason = f"provider:{prov}"
+    elif (not getattr(a, "patch", None)) and (want_model or want_effort) and \
+            (getattr(a, "agent", None) or "dsh") == "dsh":
+        # 只给了 --model / --effort：用默认线路生成一份 overlay
+        base = (cfg_all.get("worker") or {}).get("provider") or "opencode"
+        a.patch = write_provider_overlay(d, base, model=want_model, effort=want_effort)
+        tier_reason = f"model:{want_model or base}"
+    wd = worker_defaults(h)
+    wd = worker_defaults(h, getattr(a, "agent", None) or wd["agent"])
+    owner = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
+    patch = getattr(a, "patch", None) or wd.get("patch") or default_patch(h)
+    meta = {
+        "job": job, "owner": owner, "target": a.target or owner,
+        "state": "queued", "outcome": None, "task": a.task,
+        "created": now(), "started": None, "settled": None,
+        "cwd": str(cwd),
+        "patch": patch,
+        "verify_cmd": a.verify, "expect": a.expect or [],
+        "timeout": a.timeout, "session_id": None, "rounds": [],
+        "result": None, "verdict": None, "pid": None,
+        "mode": getattr(a, "mode", "run"),
+        "tier": tier, "tier_reason": tier_reason,
+        "agent": getattr(a, "agent", None) or wd["agent"],
+        "model": getattr(a, "model", None) or wd["model"],
+        "effort": getattr(a, "effort", None) or wd["effort"],
+        "sandbox": getattr(a, "sandbox", None) or wd["sandbox"],
+        "agent_name": wd.get("agentName"),
+    }
+    save_meta(d, meta)
+    (d / "task.md").write_text(a.task + "\n", "utf-8")
+    if a.verify:
+        (d / "verify.txt").write_text(a.verify + "\n", "utf-8")
+    registry(h, "dispatch", meta, task=brief(a.task, 160), cwd=str(cwd),
+             target=meta["target"], mode=meta["mode"])
+    return job, d, meta
+
+
+def cmd_run(a) -> int:
+    """前台跑一个 worker。放进 dsh 的 run_in_background bash 里就是 dsh 的 job：
+    Jobs 面板可见、完成时 harness 自动通知、job_output 直接拿到终态 JSON。"""
+    h = home(a)
+    job, d, meta = _prepare_job(a, h)
+    # 第一行立刻给出 job id：dsh 后台 job 是流式的，主会话用 job_output 就能马上拿到，
+    # 不需要再 sleep + sw ps 去反查。
+    print(json.dumps({"event": "job_started", "job": job, "owner": meta["owner"],
+                      "target": meta["target"], "dir": str(d)}, ensure_ascii=False), flush=True)
+    n = 1
+    rd = d / f"r{n}"
+    rd.mkdir(exist_ok=True)
+    (rd / "task.md").write_text(a.task + "\n", "utf-8")
+    rec = round_rec(meta, n)
+    rec.update(kind="run", dir=str(rd), started=now())
+    save_meta(d, meta)
+    _run_once(h, d, meta, n, rd, a.task, None, mirror=not getattr(a, 'quiet', False))
+    meta = load_meta(d)
+    out = summarize(d, meta)
+    out["result_file"] = (meta.get("result") or {}).get("file")
+    print(json.dumps(out, ensure_ascii=False))
+    ok = meta.get("outcome") == "ok" and (meta.get("verdict") or {}).get("verdict") != "fail"
+    return 0 if ok else 1
+
+
+def spawn_round(a, h: Path, d: Path, meta: dict, task: str, kind: str) -> None:
+    n = len(meta["rounds"]) + 1
+    rd = d / f"r{n}"
+    rd.mkdir(exist_ok=True)
+    (rd / "task.md").write_text(task + "\n", "utf-8")  # 全文，避免 argv 与截断问题
+    meta["rounds"].append({"n": n, "kind": kind, "task": brief(task, 200), "dir": str(rd),
+                           "started": now(), "exit": None})
+    save_meta(d, meta)
+    args = [sys.executable, str(Path(__file__).resolve()), "_run",
+            "--job", meta["job"], "--round", str(n)]
+    if getattr(a, "session_id", None):
+        args += ["--session-id", a.session_id]
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (d / "supervisor.log").open("a", encoding="utf-8")
+    subprocess.Popen(args, cwd=str(d), stdout=log, stderr=log,
+                     stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    log.close()
+
+
+def agent_of(meta: dict) -> str:
+    return (meta.get("agent") or "dsh").lower()
+
+
+def build_headless_cmd(meta: dict, session_id: str | None) -> list[str]:
+    """按 meta.agent 构造命令：dsh headless / codex exec / claude -p。"""
+    agent = agent_of(meta)
+    if agent == "codex":
+        codex = shutil.which("codex") or "codex"
+        cmd = [codex, "exec"]
+        if session_id:                      # codex 的续跑：exec resume <thread_id>
+            cmd += ["resume", session_id]
+        cmd += ["--json", "--skip-git-repo-check",
+                "-s", meta.get("sandbox") or "workspace-write"]
+        if meta.get("effort"):
+            cmd += ["-c", 'model_reasoning_effort="%s"' % meta["effort"]]
+        if meta.get("model"):
+            cmd += ["-m", meta["model"]]
+        if not session_id:                  # resume 不接受 -C，靠进程 cwd
+            cmd += ["-C", meta["cwd"]]
+        return cmd
+    if agent == "opencode":
+        oc = shutil.which("opencode") or "opencode"
+        # --standalone：用私有 server 在本进程 cwd 启动，否则会复用后台服务的工作目录
+        cmd = [oc, "run", "--standalone", "--format", "json", "--auto", "--thinking"]
+        if meta.get("model"):
+            cmd += ["--model", meta["model"]]
+        if meta.get("agent_name"):
+            cmd += ["--agent", meta["agent_name"]]
+        if session_id:
+            cmd += ["--session", session_id]
+        return cmd
+    if agent == "claude":
+        claude = shutil.which("claude") or "claude"
+        cmd = [claude, "-p", "--output-format", "stream-json", "--verbose"]
+        if meta.get("model"):
+            cmd += ["--model", meta["model"]]
+        if session_id:
+            cmd += ["--resume", session_id]
+        return cmd
+    dsh = shutil.which("dsh") or "dsh"
+    # launcher 级参数必须在 app 参数之前：--patch 属于 dsh 启动器，--json 属于 headless app
+    cmd = [dsh, "--profile", "headless"]
+    if meta.get("patch"):
+        cmd += ["--patch", str(Path(meta["patch"]).expanduser())]
+    cmd += ["--json"]
+    if session_id:
+        cmd += ["--session-id", session_id]
+    return cmd
+
+
+# ---------------------------------------------------------------- watcher（进程内）
+
+def round_rec(meta: dict, n: int) -> dict:
+    for r in meta.setdefault("rounds", []):
+        if r.get("n") == n:
+            return r
+    r = {"n": n, "kind": "round", "task": None, "dir": None, "started": now(), "exit": None}
+    meta["rounds"].append(r)
+    return r
+
+
+def cmd__run(a) -> int:
+    """真正的启动器：跑一轮 dsh headless，流式落 events，收尾写 settled 与通知。"""
+    h = home(a)
+    d = h / "jobs" / a.job
+    meta = load_meta(d)
+    n = a.round
+    rd = d / f"r{n}"
+    rd.mkdir(exist_ok=True)
+    tfile = rd / "task.md"
+    task = tfile.read_text("utf-8") if tfile.exists() else meta.get("task", "")
+    session_id = a.session_id or meta.get("session_id")
+    rec = round_rec(meta, n)
+    rec.update(dir=str(rd), started=now())
+    try:
+        return _run_once(h, d, meta, n, rd, task, session_id)
+    except BaseException as e:  # 兜底：绝不把 job 留在 running
+        meta.update(state="settled", outcome="error", settled=now())
+        meta["result"] = {"chars": 0, "preview": f"supervisor crash: {e!r}", "file": None}
+        rec.update(exit=None, ended=now(), outcome="error", error=brief(repr(e), 400))
+        save_meta(d, meta)
+        registry(h, "settle", meta, round=n, exit=None, outcome="error", crash=repr(e))
+        emit_notice(h, d, meta)
+        return 1
+
+
+def _mirror(line: str) -> None:
+    """把 worker 的动静实时打到本进程 stdout：dsh 后台 job 里就是可见的工作日志。"""
+    try:
+        print(f"{datetime.now().strftime('%H:%M:%S')} {line}", flush=True)
+    except Exception:
+        pass
+
+
+def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
+              session_id: str | None, mirror: bool = False) -> int:
+    rec = round_rec(meta, n)
+    ev_path = rd / "events.jsonl"
+    err = (rd / "stderr.log").open("w", encoding="utf-8")
+    ev_out = ev_path.open("w", encoding="utf-8")
+    agent = agent_of(meta)
+    prompt = task
+    if agent in ("codex", "claude", "opencode") and len(task) > 20000:
+        tfile = rd / "prompt.md"      # 超长任务书落盘，argv 只给指引
+        tfile.write_text(task, "utf-8")
+        prompt = f"任务书在 {tfile}，先完整读完它再开工。\n\n" + task[:2000]
+    cmd = build_headless_cmd(meta, session_id)
+    if agent in ("codex", "claude", "opencode"):
+        cmd = cmd + [prompt]
+        stdin_arg = subprocess.DEVNULL
+    else:
+        stdin_arg = subprocess.PIPE
+    # stdout 直接落文件：子进程（chromium 等）继承 fd 也不会把读循环吊死
+    env_worker = agent_env(meta)        # 含 PWD 与引擎专属 env（codex 代理）
+    proc = subprocess.Popen(cmd, cwd=meta["cwd"], stdin=stdin_arg,
+                            stdout=ev_out, stderr=err, text=True,
+                            encoding="utf-8", errors="replace", env=env_worker)
+    meta.update(state="running", started=meta.get("started") or now(), pid=proc.pid)
+    save_meta(d, meta)
+    registry(h, "start", meta, round=n, pid=proc.pid, session=session_id)
+
+    if stdin_arg is subprocess.PIPE:
+        try:
+            proc.stdin.write(task if task.endswith("\n") else task + "\n")
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    final_text = ""
+    turn_error = None
+    timed_out = False
+    deadline = time.time() + meta["timeout"] if meta.get("timeout") else None
+
+    def emit(line: str) -> None:
+        _mirror(line)
+        try:
+            with (rd / "mirror.log").open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now().strftime('%H:%M:%S')} {line}\n")
+        except Exception:
+            pass
+
+    def drain(objs):
+        nonlocal final_text, turn_error
+        agent = agent_of(meta)
+        for obj in objs:
+            t = obj.get("type")
+            if agent == "codex":
+                if t == "thread.started":
+                    sid = obj.get("thread_id")
+                    if sid:
+                        meta["session_id"] = sid
+                        rec["session_id"] = sid
+                        save_meta(d, meta)
+                        if mirror:
+                            print(json.dumps({"event": "worker_session", "job": meta["job"],
+                                              "session": sid, "agent": "codex",
+                                              "cwd": meta["cwd"]}, ensure_ascii=False), flush=True)
+                elif t == "item.completed":
+                    it = obj.get("item") or {}
+                    kind = it.get("type")
+                    if kind == "agent_message":
+                        final_text = it.get("text") or final_text
+                        if mirror and (it.get("text") or "").strip():
+                            emit("[say] " + brief(it.get("text"), 240))
+                    elif kind == "command_execution":
+                        if mirror:
+                            emit(f"[tool] bash {brief(it.get('command'), 200)}")
+                            if it.get("aggregated_output"):
+                                emit(f"[result] exit={it.get('exit_code')} "
+                                     + brief(it.get("aggregated_output"), 160))
+                    elif kind == "reasoning":
+                        if mirror and (it.get("text") or "").strip():
+                            emit("[think] " + brief(it.get("text"), 180))
+                    elif kind in ("file_change", "patch"):
+                        if mirror:
+                            emit(f"[write] {brief(json.dumps(it, ensure_ascii=False), 200)}")
+                elif t == "turn.completed":
+                    pass
+                elif t in ("error", "turn.failed"):
+                    msg = obj.get("message") or (obj.get("error") or {}).get("message") or "codex error"
+                    turn_error = msg
+                    if mirror:
+                        emit("[error] " + brief(msg, 200))
+                continue
+            if agent == "opencode":
+                sid0 = obj.get("sessionID")
+                if sid0 and not meta.get("session_id"):
+                    meta["session_id"] = sid0
+                    rec["session_id"] = sid0
+                    save_meta(d, meta)
+                if t == "text":
+                    txt = (obj.get("part") or {}).get("text")
+                    if txt:
+                        final_text = txt or final_text
+                        if mirror:
+                            emit("[say] " + brief(txt, 240))
+                elif t == "tool":
+                    if mirror:
+                        part = obj.get("part") or {}
+                        emit(f"[tool] {part.get('tool')} {brief(json.dumps(part.get('state'), ensure_ascii=False), 180)}")
+                elif t == "step_finish" and (obj.get("part") or {}).get("reason") == "error":
+                    turn_error = "opencode step error"
+                continue
+            if agent == "claude":
+                if t == "result":
+                    final_text = obj.get("result") or final_text
+                    sid = obj.get("session_id")
+                    if sid and not meta.get("session_id"):
+                        meta["session_id"] = sid
+                        rec["session_id"] = sid
+                        save_meta(d, meta)
+                elif t == "assistant":
+                    for block in ((obj.get("message") or {}).get("content") or []):
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            final_text = block.get("text") or final_text
+                            if mirror and block.get("text", "").strip():
+                                emit("[say] " + brief(block.get("text"), 240))
+                elif t == "system" and obj.get("subtype") == "init":
+                    sid = obj.get("session_id")
+                    if sid:
+                        meta["session_id"] = sid
+                        rec["session_id"] = sid
+                        save_meta(d, meta)
+                continue
+            if t == "session":
+                sid = obj.get("sessionId")
+                if sid:
+                    meta["session_id"] = sid
+                    rec["session_id"] = sid
+                    save_meta(d, meta)
+                    if mirror:
+                        print(json.dumps({"event": "worker_session", "job": meta["job"],
+                                          "session": sid, "cwd": meta["cwd"],
+                                          "open": "在 UI 的该 workspace 会话列表里打开它看完整对话"},
+                                         ensure_ascii=False), flush=True)
+            elif t in ("text", "final"):
+                final_text = obj.get("text") or final_text
+                if mirror and t == "text" and (obj.get("text") or "").strip():
+                    emit("[say] " + brief(obj.get("text"), 240))
+            elif t == "tool_call":
+                if mirror:
+                    payload = json.dumps(obj.get("input"), ensure_ascii=False)
+                    emit(f"[tool] {obj.get('tool')} {brief(payload, 200)}")
+            elif t == "tool_result":
+                if mirror:
+                    res = obj.get("result")
+                    res = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+                    emit(f"[result] {obj.get('status') or ''} {brief(res, 160)}")
+            elif t == "thinking":
+                if mirror and (obj.get("text") or "").strip():
+                    emit("[think] " + brief(obj.get("text"), 180))
+            elif t == "error":
+                if mirror:
+                    emit("[error] " + brief(obj.get("message"), 200))
+            elif t == "status" and obj.get("phase") == "turn_end":
+                r = obj.get("reason") or {}
+                if r.get("kind") == "error":
+                    turn_error = (r.get("error") or {}).get("message") or "unknown error"
+                    if mirror:
+                        emit("[turn_end error] " + brief(turn_error, 200))
+
+    off, buf = 0, b""
+    while True:
+        off, buf, objs = _read_new_events(ev_path, off, buf)
+        if objs:
+            drain(objs)
+        rc = proc.poll()
+        if rc is not None:
+            off, buf, objs = _read_new_events(ev_path, off, buf)
+            if objs:
+                drain(objs)
+            break
+        if deadline and time.time() > deadline:
+            timed_out = True
+            deadline = None
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                pass
+        time.sleep(0.4)
+
+    try:
+        code = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        code = proc.wait()
+    ev_out.close(); err.close()
+
+    (rd / "result.md").write_text(final_text + "\n", "utf-8")
+    if timed_out:
+        outcome = "timeout"
+    elif turn_error:
+        outcome = "error"
+    elif code != 0:
+        outcome = "failed"
+    elif not final_text.strip():
+        outcome = "empty"
+    else:
+        outcome = "ok"
+
+    rec.update(exit=code, ended=now(), outcome=outcome, error=brief(turn_error, 400))
+    meta["state"] = "settled"
+    meta["outcome"] = outcome
+    meta["settled"] = now()
+    meta["result"] = {"chars": len(final_text), "preview": brief(final_text, 1200),
+                      "file": str(rd / "result.md")}
+    save_meta(d, meta)
+    registry(h, "settle", meta, round=n, exit=code, outcome=outcome, pid=proc.pid)
+
+    if meta.get("verify_cmd") and not meta.get("verdict"):
+        try:
+            run_verify(h, d, meta, cmd=meta["verify_cmd"], expect=meta.get("expect") or [])
+        except Exception as e:
+            registry(h, "verify", meta, verdict="error", error=repr(e))
+
+    emit_notice(h, d, meta)
+    return 0
+
+
+def snapshot(cwd: str, patterns: list[str]) -> list[dict]:
+    res = []
+    for pat in patterns:
+        hits = sorted(glob.glob(os.path.join(cwd, pat), recursive=True))[:20]
+        res.append({"pattern": pat, "count": len(hits), "hits": hits})
+    return res
+
+
+def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
+               timeout: int = 1800) -> dict:
+    started = now()
+    try:
+        p = subprocess.run(cmd, shell=True, cwd=meta["cwd"], text=True,
+                           capture_output=True, timeout=timeout)
+        code, out, err = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        code, out, err = 124, (e.stdout or "") if isinstance(e.stdout, str) else "", "verify timeout"
+    arts = snapshot(meta["cwd"], expect) if expect else []
+    arts_ok = all(x["count"] > 0 for x in arts)
+    verdict = "pass" if code == 0 and arts_ok else "fail"
+    v = {
+        "verdict": verdict,
+        "cmd": cmd,
+        "exit": code,
+        "started": started,
+        "ended": now(),
+        "stdout_tail": (out or "")[-4000:],
+        "stderr_tail": (err or "")[-2000:],
+        "artifacts": arts,
+        "expect_ok": arts_ok,
+    }
+    (d / "verdict.json").write_text(json.dumps(v, ensure_ascii=False, indent=2), "utf-8")
+    meta["verify_cmd"] = cmd          # --cmd 覆盖后，后续续跑沿用新 gate
+    meta["verdict"] = {"verdict": verdict, "exit": code, "cmd": cmd,
+                       "expect_ok": arts_ok, "file": str(d / "verdict.json")}
+    if verdict == "pass" and meta.get("outcome") == "ok":
+        meta["state"] = "verified"
+    save_meta(d, meta)
+    registry(h, "verify", meta, verdict=verdict, exit=code)
+    return v
+
+
+def cmd_verify(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    cmd = a.cmd or meta.get("verify_cmd")
+    if not cmd:
+        die("no verify command: pass --cmd or dispatch with --verify")
+    expect = a.expect or meta.get("expect") or []
+    v = run_verify(h, d, meta, cmd=cmd, expect=expect)
+    print(json.dumps({"job": a.job, **{k: v[k] for k in ("verdict", "exit", "expect_ok")},
+                      "file": str(d / "verdict.json")}, ensure_ascii=False))
+    return 0 if v["verdict"] == "pass" else 1
+
+
+# ---------------------------------------------------------------- 通知
+
+def notice_path(h: Path, owner: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", owner or "main")
+    return h / "notices" / f"{safe}.jsonl"
+
+
+def delivery_templates(meta: dict) -> dict:
+    result = (meta.get("result") or {}).get("preview") or ""
+    verdict = (meta.get("verdict") or {}).get("verdict") or "n/a"
+    head = f"[worker {meta['job']}] outcome={meta.get('outcome')} verdict={verdict}"
+    body = f"{head}\n结果: {brief(result, 600)}\n轮次目录: {job_hint(meta)}"
+    follow = (
+        f"{body}\n"
+        f"请验收：`sw verify {meta['job']}`（带 --cmd 可换命令），"
+        f"通过就收尾归档；不通过用 `sw continue {meta['job']} \"<修正要求>\"` 续跑。"
+    )
+    inject = (
+        f"{head} 已 settled，不要打断当前步骤，随后处理；"
+        f"待办：验收 `sw verify {meta['job']}` / 续跑 `sw continue {meta['job']} \"…\"`。"
+    )
+    return {"followup": follow, "inject": inject}
+
+
+def job_hint(meta: dict) -> str:
+    rounds = meta.get("rounds") or []
+    return rounds[-1]["dir"] if rounds else ""
+
+
+def emit_notice(h: Path, d: Path, meta: dict) -> None:
+    tpl = delivery_templates(meta)
+    notice = {
+        "ts": now(),
+        "kind": "job_settled",
+        "job": meta["job"],
+        "owner": meta.get("owner"),
+        "target": meta.get("target"),
+        "outcome": meta.get("outcome"),
+        "verdict": (meta.get("verdict") or {}).get("verdict"),
+        "state": meta.get("state"),
+        "job_dir": str(d),
+        "session_id": meta.get("session_id"),
+        "template": tpl,
+    }
+    append_jsonl(notice_path(h, meta.get("owner") or "main"), notice)
+
+
+def cmd_suggest(a) -> int:
+    h = home(a)
+    meta = load_meta(job_dir(h, a.job))
+    print(json.dumps(delivery_templates(meta), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_inbox(a) -> int:
+    h = home(a)
+    owner = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
+    p = notice_path(h, owner)
+    rows = read_jsonl(p)
+    if a.mode:
+        rows = [r for r in rows if (r.get("template") or {}).get(a.mode)]
+    unread = [r for r in rows if not r.get("read")]
+    if a.ack and not a.peek:
+        # 标记已读：整体重写
+        for r in rows:
+            r["read"] = True
+        tmp = p.with_suffix(".jsonl.tmp")
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), "utf-8")
+        tmp.replace(p)
+    out = []
+    for r in unread:
+        item = {k: r.get(k) for k in ("ts", "job", "outcome", "verdict", "state", "job_dir", "session_id")}
+        if a.mode:
+            item["message"] = (r.get("template") or {}).get(a.mode)
+        out.append(item)
+    print(json.dumps({"owner": owner, "count": len(out), "notices": out}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_notify(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    emit_notice(h, d, meta)
+    tpl = delivery_templates(meta)
+    print(json.dumps({"job": a.job, "mode": a.mode or "followup",
+                      "target": a.target or meta.get("target"),
+                      "message": tpl[a.mode or "followup"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------- 续跑
+
+def cmd_continue(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    sid = a.session_id or meta.get("session_id")
+    if not sid:
+        meta["task"] = a.message
+        meta["verdict"] = None
+        save_meta(d, meta)
+        print(json.dumps({"job": a.job, "note": "no worker session yet; queued fresh round",
+                          "task": brief(a.message, 120)}, ensure_ascii=False))
+        spawn_round(a, h, d, meta, task=a.message, kind="continue")
+        registry(h, "continue", meta, session=None, mode="fresh")
+        return 0
+    meta["state"] = "running"
+    meta["outcome"] = None
+    meta["verdict"] = None          # 上一轮验收结论作废，settled 后重跑 gate
+    save_meta(d, meta)
+    spawn_round(a, h, d, meta, task=a.message, kind="continue")
+    registry(h, "continue", meta, session=sid, mode="resume")
+    print(json.dumps({"job": a.job, "session_id": sid, "state": "running",
+                      "follow": f"sw wait {a.job}"}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- 观测
+
+def summarize(d: Path, meta: dict) -> dict:
+    rounds = []
+    for r in meta.get("rounds") or []:
+        rounds.append({k: r.get(k) for k in ("n", "kind", "exit", "outcome", "session_id", "error")})
+    return {
+        "job": meta["job"],
+        "state": meta.get("state"),
+        "outcome": meta.get("outcome"),
+        "owner": meta.get("owner"),
+        "target": meta.get("target"),
+        "cwd": meta.get("cwd"),
+        "created": meta.get("created"),
+        "settled": meta.get("settled"),
+        "session_id": meta.get("session_id"),
+        "rounds": rounds,
+        "verdict": meta.get("verdict"),
+        "result_preview": (meta.get("result") or {}).get("preview"),
+        "dir": str(d),
+    }
+
+
+def cmd_status(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    print(json.dumps(summarize(d, load_meta(d)), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_list(a) -> int:
+    h = home(a)
+    rows = []
+    for d in sorted((h / "jobs").iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not d.is_dir():
+            continue
+        try:
+            meta = load_meta(d)
+        except SystemExit:
+            continue
+        if a.state and meta.get("state") not in a.state.split(","):
+            continue
+        if a.owner and meta.get("owner") != a.owner:
+            continue
+        rows.append({"job": meta["job"], "state": meta.get("state"), "outcome": meta.get("outcome"),
+                     "verdict": (meta.get("verdict") or {}).get("verdict"),
+                     "owner": meta.get("owner"), "settled": meta.get("settled"),
+                     "task": brief(meta.get("task"), 80)})
+        if len(rows) >= a.limit:
+            break
+    print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_log(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    files = sorted(p for p in d.glob("r*/events.jsonl"))
+    if not files:
+        die(f"no events yet: {a.job}")
+    p = files[-1]
+    lines = p.read_text("utf-8", errors="replace").splitlines()
+    if a.follow:
+        deadline = time.time() + a.timeout if a.timeout else None
+        pos = 0
+        while True:
+            if p.exists():
+                txt = p.read_text("utf-8", errors="replace").splitlines()
+                for line in txt[pos:]:
+                    print(fmt_event(line), flush=True)
+                pos = len(txt)
+            m = load_meta(d)
+            if m.get("state") in ("settled", "verified", "canceled"):
+                print(f"-- settled: outcome={m.get('outcome')} verdict={(m.get('verdict') or {}).get('verdict')}")
+                return 0
+            if deadline and time.time() > deadline:
+                print("-- timeout waiting")
+                return 0
+            time.sleep(1.0)
+    for line in lines[-a.n:]:
+        print(fmt_event(line))
+    return 0
+
+
+def fmt_event(line: str) -> str:
+    try:
+        o = json.loads(line)
+    except Exception:
+        return line
+    t = o.get("type")
+    if t == "text":
+        return f"[text] {brief(o.get('text'), 400)}"
+    if t == "final":
+        return f"[final] {brief(o.get('text'), 400)}"
+    if t == "session":
+        return f"[session] {o.get('sessionId')} cwd={o.get('cwd')}"
+    if t == "tool_call":
+        payload = json.dumps(o.get("input"), ensure_ascii=False)
+        return f"[tool] {o.get('tool')} {brief(payload, 200)}"
+    if t == "tool_result":
+        payload = o.get("result")
+        payload = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+        return f"[result] {o.get('status') or ''} {brief(payload, 200)}"
+    if t == "error":
+        return f"[error] {o.get('message')}"
+    if t == "status":
+        u = o.get("usage") or {}
+        extra = ""
+        if u:
+            extra = f" in={u.get('inputTokens')} out={u.get('outputTokens')} ctx={u.get('totalTokens')}"
+        r = o.get("reason")
+        extra += f" reason={json.dumps(r, ensure_ascii=False)}" if r else ""
+        return f"[{o.get('phase')}] turn={o.get('turn')} step={o.get('step')}{extra}"
+    return line
+
+
+def cmd_wait(a) -> int:
+    """注意：这会阻塞调用方（通常是主会话的 bash 工具）。
+    主会话想保持可对话，应把本命令放进后台 job，或改用 `sw brief` / `sw inbox`。"""
+    h = home(a)
+    deadline = time.time() + a.timeout if a.timeout else None
+    pending = list(a.jobs)
+    done = {}
+    while pending:
+        for j in list(pending):
+            meta = load_meta(job_dir(h, j))
+            if meta.get("state") in ("settled", "verified", "canceled"):
+                done[j] = summarize(h / "jobs" / j, meta)
+                pending.remove(j)
+        if not pending:
+            break
+        if deadline and time.time() > deadline:
+            for j in pending:
+                done[j] = {"job": j, "state": "waiting"}
+            break
+        time.sleep(1.0)
+    print(json.dumps(done, ensure_ascii=False, indent=2))
+    bad = [j for j, v in done.items() if v.get("outcome") not in ("ok",) or
+           (v.get("verdict") or {}).get("verdict") == "fail"]
+    return 0 if not bad else 1
+
+
+
+def job_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def last_round_activity(d: Path) -> tuple[str, str]:
+    """返回 (最近阶段, 最近一行摘要)，只读文件尾部，快。"""
+    rounds = sorted(d.glob("r*/events.jsonl"))
+    if not rounds:
+        return "queued", "尚无事件"
+    p = rounds[-1]
+    try:
+        with p.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 40000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return "unknown", "无法读取事件"
+    phase, line = "running", ""
+    for raw in tail:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        t = o.get("type")
+        if t == "status":
+            ph = o.get("phase") or ""
+            step = o.get("step")
+            phase = f"{ph} step={step}" if step else ph
+        elif t == "tool_call":
+            payload = json.dumps(o.get("input"), ensure_ascii=False)
+            line = f"{o.get('tool')} {brief(payload, 90)}"
+        elif t == "text":
+            line = brief(o.get("text"), 90)
+        elif t == "final":
+            line = brief(o.get("text"), 90)
+        elif t == "error":
+            line = f"ERROR {brief(o.get('message'), 90)}"
+    return phase, line
+
+
+def cmd_brief(a) -> int:
+    """一行进度：给主会话在 <1s 内回答"现在到哪了"。"""
+    h = home(a)
+    d = job_dir(h, a.job)
+    m = load_meta(d)
+    alive = job_alive(m.get("pid"))
+    try:
+        started = datetime.fromisoformat(m.get("started") or m.get("created"))
+        elapsed = int((datetime.now(timezone.utc).astimezone() - started).total_seconds())
+        es = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+    except Exception:
+        es = "?"
+    phase, last = last_round_activity(d)
+    verdict = (m.get("verdict") or {}).get("verdict") or "pending"
+    line = (f"{m['job']} {m.get('state')} {es} | 进程{'活' if alive else '已退出'} | "
+            f"{phase} | 最近: {last or '-'} | verify={verdict}")
+    print(json.dumps({"job": m["job"], "state": m.get("state"), "outcome": m.get("outcome"),
+                      "elapsed": es, "alive": alive, "phase": phase, "last": last,
+                      "verdict": verdict, "session_id": m.get("session_id"),
+                      "line": line}, ensure_ascii=False) if a.json else line)
+    return 0
+
+
+def cmd_cancel(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    pid = meta.get("pid")
+    if pid:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+    meta.update(state="canceled", outcome="canceled", settled=now())
+    save_meta(d, meta)
+    registry(h, "cancel", meta)
+    print(json.dumps({"job": a.job, "state": "canceled"}, ensure_ascii=False))
+    return 0
+
+
+
+
+def _read_new_events(path: Path, off: int, buf: bytes):
+    """从 events.jsonl 增量读：返回 (新 offset, 未完成的行缓冲, 已解析事件)。"""
+    try:
+        with path.open("rb") as f:
+            f.seek(off)
+            data = f.read()
+    except FileNotFoundError:
+        return off, buf, []
+    if not data:
+        return off, buf, []
+    off += len(data)
+    buf += data
+    *lines, buf = buf.split(b"\n")
+    objs = []
+    for line in lines:
+        line = line.strip()
+        if not line.startswith(b"{"):
+            continue
+        try:
+            objs.append(json.loads(line.decode("utf-8", "replace")))
+        except Exception:
+            pass
+    return off, buf, objs
+
+
+def reap_job(h: Path, d: Path, reason: str = "worker process is gone") -> dict | None:
+    """收尾孤儿 job：state=running 但 worker 进程已死。"""
+    m = load_meta(d)
+    if m.get("state") != "running":
+        return None
+    if job_alive(m.get("pid")):
+        return None
+    rec = round_rec(m, len(m.get("rounds") or []) or 1)
+    phase, last = last_round_activity(d)
+    m.update(state="settled", outcome="stalled", settled=now())
+    m["result"] = {"chars": 0, "preview": f"reaped: {reason}（最后停在 {phase} / {brief(last, 160)}）",
+                   "file": None}
+    rec.update(outcome="stalled", ended=now(), error=f"reaped: {reason}")
+    save_meta(d, m)
+    registry(h, "reaped", m, reason=reason, phase=phase)
+    emit_notice(h, d, m)
+    return {"job": m["job"], "outcome": "stalled", "phase": phase, "last": brief(last, 120)}
+
+
+def cmd_reap(a) -> int:
+    """手动收尾所有「进程已死但状态还是 running」的 job（patrol 也会自动做）。"""
+    h = home(a)
+    out = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            r = reap_job(h, d, a.reason)
+        except SystemExit:
+            continue
+        if r:
+            out.append(r)
+    print(json.dumps({"reaped": out, "count": len(out)}, ensure_ascii=False, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------- patrol（定时巡检）
+
+PATROL_INTERVAL = 120         # 秒：多久记一次进度（默认 2 分钟；config.json 的 patrol.interval 可改）
+PATROL_STALL = 600            # 秒：多久没新事件就算卡住（默认 10 分钟；长命令不会误报）
+
+
+def patrol_defaults(h: Path) -> tuple[int, int]:
+    """config.json 的 patrol 段优先：{"patrol": {"interval": 300, "stall": 900}}"""
+    iv, st = PATROL_INTERVAL, PATROL_STALL
+    cfg = h / "config.json"
+    if cfg.exists():
+        try:
+            p = json.loads(cfg.read_text("utf-8")).get("patrol") or {}
+            iv = int(p.get("interval") or iv)
+            st = int(p.get("stall") or st)
+        except Exception:
+            pass
+    return max(30, iv), max(iv + 60, st)
+
+
+def save_patrol_defaults(h: Path, interval: int | None, stall: int | None) -> None:
+    cfg = h / "config.json"
+    data = {}
+    if cfg.exists():
+        try:
+            data = json.loads(cfg.read_text("utf-8"))
+        except Exception:
+            data = {}
+    cur = data.get("patrol") or {}
+    if interval:
+        cur["interval"] = int(interval)
+    if stall:
+        cur["stall"] = int(stall)
+    if cur:
+        data["patrol"] = cur
+        cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+
+
+def trim_jsonl(p: Path, keep: int = 400, min_bytes: int = 262144) -> None:
+    """progress.jsonl 长期跑会长大：超过阈值就只留最后 keep 行。"""
+    try:
+        if p.stat().st_size < min_bytes:
+            return
+        lines = p.read_text("utf-8", errors="replace").splitlines()
+        if len(lines) <= keep:
+            return
+        p.write_text("\n".join(lines[-keep:]) + "\n", "utf-8")
+    except Exception:
+        pass
+
+
+def patrol_pid(h: Path):
+    f = h / "patrol.pid"
+    if not f.exists():
+        return None
+    try:
+        pid = int(f.read_text().strip())
+    except Exception:
+        return None
+    return pid if job_alive(pid) else None
+
+
+def ensure_patrol(h: Path) -> bool:
+    """保证有一个常驻巡检进程；dispatch 时自动拉起，用户不必手动。"""
+    if patrol_pid(h):
+        return False
+    iv, st = patrol_defaults(h)
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (h / "patrol.log").open("a", encoding="utf-8")
+    try:
+        p = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "patrol", "_loop",
+             "--interval", str(iv), "--stall", str(st)],
+            cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+            start_new_session=True, env=env)
+        (h / "patrol.pid").write_text(str(p.pid), "utf-8")
+        return True
+    finally:
+        log.close()
+
+
+def _events_mtime(d: Path) -> float:
+    ms = [p.stat().st_mtime for p in d.glob("r*/events.jsonl")]
+    return max(ms) if ms else d.stat().st_mtime
+
+
+def _noticed_recently(h: Path, owner: str, job: str, kind: str, window: float) -> bool:
+    p = notice_path(h, owner or "main")
+    if not p.exists():
+        return False
+    cutoff = time.time() - window
+    try:
+        lines = p.read_text("utf-8", errors="replace").splitlines()[-80:]
+    except Exception:
+        return False
+    for line in reversed(lines):
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if o.get("job") == job and o.get("kind") == kind:
+            try:
+                if datetime.fromisoformat(o["ts"]).timestamp() > cutoff:
+                    return True
+            except Exception:
+                return True
+    return False
+
+
+def patrol_tick(h: Path, stall: int) -> list[dict]:
+    """扫一遍所有 running job：记进度、写卡住告警。返回本 tick 的行。"""
+    rows = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            m = load_meta(d)
+        except SystemExit:
+            continue
+        if m.get("state") not in ("running", "queued"):
+            continue
+        if m.get("state") == "running" and not job_alive(m.get("pid")):
+            try:
+                reaped = reap_job(h, d, "patrol: worker 进程已退出")
+            except SystemExit:
+                reaped = None
+            if reaped:
+                rows.append({"ts": now(), **reaped, "reaped": True})
+            continue
+        idle = int(time.time() - _events_mtime(d))
+        phase, last = last_round_activity(d)
+        row = {"ts": now(), "job": m["job"], "owner": m.get("owner"), "state": m.get("state"),
+               "idle_s": idle, "phase": phase, "last": brief(last, 160),
+               "session_id": m.get("session_id")}
+        append_jsonl(d / "progress.jsonl", row)
+        trim_jsonl(d / "progress.jsonl")
+        rows.append(row)
+        if idle > stall and not _noticed_recently(h, m.get("owner") or "main", m["job"], "job_stalled", stall):
+            append_jsonl(notice_path(h, m.get("owner") or "main"), {
+                "ts": now(), "kind": "job_stalled", "job": m["job"], "owner": m.get("owner"),
+                "state": m.get("state"), "outcome": m.get("outcome"),
+                "target": m.get("target"), "idle_s": idle, "phase": phase, "job_dir": str(d),
+                "session_id": m.get("session_id"),
+                "template": {
+                    "followup": (f"[worker {m['job']}] 已 {idle // 60} 分钟没有新事件（进程"
+                                 f"{'还在' if job_alive(m.get('pid')) else '已退出'}），停在：{brief(last, 200)}\n"
+                                 f"判读：`sw log {m['job']} -n 20`；要推进就 `sw continue {m['job']} \"<补充约束>\"`，"
+                                 f"要放弃就 `sw cancel {m['job']}`。"),
+                    "inject": f"[worker {m['job']}] 卡住 {idle // 60} 分钟，待判读（sw log/sw continue/sw cancel）。",
+                },
+            })
+            registry(h, "stalled", m, idle_s=idle)
+    append_jsonl(h / "patrol.jsonl", {"ts": now(), "running": len(rows)})
+    return rows
+
+
+def patrol_loop(h: Path, interval: int, stall: int) -> int:
+    """常驻巡检；连续 1 小时没有在跑的 job 就自行退出，下次 dispatch 再拉起。"""
+    idle_ticks = 0
+    while True:
+        try:
+            rows = patrol_tick(h, stall)
+        except Exception as e:  # 巡检自身不能死
+            rows = []
+            append_jsonl(h / "patrol.jsonl", {"ts": now(), "error": repr(e)})
+        idle_ticks = 0 if rows else idle_ticks + 1
+        if idle_ticks >= 60:
+            try:
+                (h / "patrol.pid").unlink()
+            except Exception:
+                pass
+            append_jsonl(h / "patrol.jsonl", {"ts": now(), "event": "exit_idle"})
+            return 0
+        time.sleep(interval)
+
+
+def cmd_ps(a) -> int:
+    """一行一个 job 的全局视图（running 排前）。"""
+    h = home(a)
+    rows = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            m = load_meta(d)
+        except SystemExit:
+            continue
+        if a.state and m.get("state") not in a.state.split(","):
+            continue
+        phase, last = last_round_activity(d)
+        alive = job_alive(m.get("pid")) if m.get("state") == "running" else None
+        rows.append({"job": m["job"], "state": m.get("state"), "outcome": m.get("outcome"),
+                     "phase": phase, "last": brief(last, 80),
+                     "verdict": (m.get("verdict") or {}).get("verdict"),
+                     "alive": alive})
+    order = {"running": 0, "queued": 1, "settled": 2, "verified": 3, "canceled": 4}
+    rows.sort(key=lambda r: (order.get(r["state"], 9), r["job"]))
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        for r in rows:
+            print(f"{r['job']} {r['state']:8} {str(r['outcome'] or ''):7} {r['phase']:18} {r['last']}")
+    return 0
+
+
+def cmd_progress(a) -> int:
+    """某个 job 的进度历史（patrol 每分钟一行），用来看速度/卡顿趋势。"""
+    h = home(a)
+    d = job_dir(h, a.job)
+    rows = read_jsonl(d / "progress.jsonl")
+    if not rows:
+        print("no patrol samples yet（确保 patrol 在跑：sw patrol start 或任意 dispatch）")
+        return 0
+    for r in rows[-a.n:]:
+        print(f"{r['ts']} idle={r['idle_s']:>5}s {r.get('phase','')} | {r.get('last','')}")
+    return 0
+
+
+def cmd_patrol(a) -> int:
+    h = home(a)
+    if a.action == "_loop":
+        return patrol_loop(h, a.interval, a.stall)
+    if a.action == "start":
+        save_patrol_defaults(h, a.interval, a.stall)
+        old = patrol_pid(h)
+        if old:                      # 间隔变更要真生效，先停旧进程
+            try:
+                os.kill(old, signal.SIGTERM)
+            except Exception:
+                pass
+            time.sleep(0.3)
+        started = ensure_patrol(h)
+        pid = patrol_pid(h)
+        iv, st = patrol_defaults(h)
+        print(json.dumps({"patrol": "running", "pid": pid, "spawned": started,
+                          "interval": iv, "stall": st}, ensure_ascii=False))
+        return 0
+    if a.action == "stop":
+        pid = patrol_pid(h)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                (h / "patrol.pid").unlink()
+            except Exception:
+                pass
+        print(json.dumps({"patrol": "stopped", "pid": pid}, ensure_ascii=False))
+        return 0
+    if a.action == "status":
+        pid = patrol_pid(h)
+        iv, st = patrol_defaults(h)
+        last = read_jsonl(h / "patrol.jsonl")[-1:] or [None]
+        print(json.dumps({"patrol": "running" if pid else "stopped", "pid": pid,
+                          "interval": iv, "stall": st,
+                          "last_tick": last[0]}, ensure_ascii=False, indent=2))
+        return 0
+    if a.action == "tick":
+        rows = patrol_tick(h, a.stall)
+        print(json.dumps({"running": len(rows), "rows": rows}, ensure_ascii=False, indent=2))
+        return 0
+    die(f"unknown patrol action: {a.action}")
+
+
+# ---------------------------------------------------------------- dashboard（HTML 看板）
+
+DASH_CSS = """
+:root{color-scheme:dark;--bg:#0b0d12;--card:#12151c;--card2:#161a23;--line:#20242e;
+--txt:#e6e8ee;--dim:#8b93a7;--dimmer:#5c6474;--acc:#6aa8ff;--ok:#5cd6a0;--run:#7ee787;
+--bad:#ff7b72;--warn:#e3b341;--idle:#8792a8}
+*{box-sizing:border-box}
+body{margin:0;padding:22px 26px 60px;background:radial-gradient(1200px 600px at 20% -10%,#141a26 0%,var(--bg) 55%);
+color:var(--txt);font:13px/1.6 -apple-system,BlinkMacSystemFont,"SF Mono",Menlo,monospace;-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:16px;font-weight:600;letter-spacing:.01em;margin:0}
+.sub{color:var(--dimmer);font-size:11px}
+.chips{display:flex;gap:8px;margin:0 0 18px;flex-wrap:wrap}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:11px;color:var(--dim)}
+.chip b{color:var(--txt);font-weight:600}
+.chip.run{border-color:#2d4a35}.chip.run b{color:var(--run)}
+.chip.ok{border-color:#254a63}.chip.ok b{color:var(--acc)}
+.chip.bad{border-color:#4a2d2a}.chip.bad b{color:var(--bad)}
+.filters{display:flex;gap:6px;margin-bottom:14px}
+.filters button{background:var(--card);color:var(--dim);border:1px solid var(--line);border-radius:7px;
+padding:5px 11px;font:inherit;font-size:11px;cursor:pointer;transition:.15s}
+.filters button:hover{color:var(--txt);border-color:#2c3242}
+.filters button.on{background:#1b2130;color:var(--txt);border-color:#33405a}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(470px,1fr));gap:14px}
+.card{position:relative;background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
+border-radius:12px;padding:14px 16px 12px 18px;overflow:hidden}
+.card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--idle)}
+.card.running:before{background:var(--run)}
+.card.verified:before{background:var(--acc)}
+.card.failed:before{background:var(--bad)}
+.card.canceled:before{background:#3a3f4d}
+.row1{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.job{font-weight:600;color:#bcd4f6;letter-spacing:.01em}
+.job a{color:inherit;text-decoration:none}.job a:hover{text-decoration:underline}
+.badge{font-size:10px;padding:2px 7px;border-radius:5px;border:1px solid var(--line);color:var(--dim);letter-spacing:.03em}
+.badge.run{color:var(--run);border-color:#2d4a35;background:#14251a}
+.badge.ok{color:var(--acc);border-color:#254a63;background:#131f2b}
+.badge.bad{color:var(--bad);border-color:#4a2d2a;background:#221717}
+.badge.warn{color:var(--warn);border-color:#4a3f22;background:#211c12}
+.badge.dead{color:var(--dimmer)}
+.spacer{flex:1}
+.meta{color:var(--dimmer);font-size:11px;display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.meta span{white-space:nowrap}
+.task{color:var(--dim);font-size:12px;margin:0 0 8px;display:-webkit-box;-webkit-line-clamp:2;
+-webkit-box-orient:vertical;overflow:hidden}
+.now{background:#0e1117;border:1px solid #1b2030;border-radius:8px;padding:7px 10px;
+color:#93a3bd;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.now b{color:var(--idle);font-weight:500}
+details{margin-top:8px}
+summary{cursor:pointer;color:var(--dimmer);font-size:11px;outline:none;user-select:none}
+summary:hover{color:var(--dim)}
+pre{margin:6px 0 0;padding:8px 10px;background:#0a0c11;border:1px solid #171b24;border-radius:8px;
+font-size:11px;line-height:1.55;color:#8e9ab0;max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+pre .t{color:#4d566a}
+pre .tool{color:#9ecbff}pre .say{color:#5cd6a0}pre .err{color:#ff7b72}pre .think{color:#6f7a8f}
+.pulse{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--run);
+box-shadow:0 0 0 0 rgba(126,231,135,.5);animation:p 1.8s infinite}
+@keyframes p{70%{box-shadow:0 0 0 7px rgba(126,231,135,0)}100%{box-shadow:0 0 0 0 rgba(126,231,135,0)}}
+.empty{color:var(--dimmer);padding:36px;text-align:center;border:1px dashed var(--line);border-radius:12px}
+footer{margin-top:26px;color:#3f4657;font-size:11px}
+"""
+
+
+def ensure_dashboard_server(h: Path, port: int = 8765) -> int:
+    """起一个本地静态服务，让看板能在 dsh 侧栏浏览器里常驻打开（file:// 常被拦）。"""
+    pidfile = h / "dashboard.pid"
+    if pidfile.exists():
+        try:
+            pid = int(pidfile.read_text().strip())
+            if job_alive(pid):
+                return port
+        except Exception:
+            pass
+    log = (h / "dashboard-server.log").open("a", encoding="utf-8")
+    try:
+        p = subprocess.Popen([sys.executable, "-m", "http.server", str(port),
+                              "--bind", "127.0.0.1", "--directory", str(h)],
+                             stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        pidfile.write_text(str(p.pid), "utf-8")
+        time.sleep(0.4)
+        return port
+    finally:
+        log.close()
+
+
+def _mirror_tail(job_dir: Path, n: int = 10) -> list[str]:
+    files = sorted(job_dir.glob("r*/mirror.log"))
+    if not files:
+        return []
+    try:
+        lines = files[-1].read_text("utf-8", errors="replace").splitlines()
+    except Exception:
+        return []
+    return lines[-n:]
+
+
+def _log_line_html(line: str) -> str:
+    esc = html_escape(line)
+    for tag, cls in (("[tool]", "tool"), ("[say]", "say"), ("[error]", "err"),
+                     ("[think]", "think"), ("[result]", "")):
+        if tag in esc:
+            return f'<span class="{cls}">{esc}</span>'
+    return f'<span class="t">{esc}</span>'
+
+
+def cmd_dashboard(a) -> int:
+    """生成 HTML 看板：卡片式 worker 列表 + 实时镜像日志，2 秒自动刷新。"""
+    h = home(a)
+    items = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            m = load_meta(d)
+        except SystemExit:
+            continue
+        items.append((d, m))
+    items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+    if a.limit:
+        items = items[: a.limit]
+
+    running = [x for x in items if x[1].get("state") == "running"]
+    verified = [x for x in items if x[1].get("state") == "verified"]
+    failed = [x for x in items if (x[1].get("outcome") in ("failed", "error", "timeout", "stalled")
+                                  or (x[1].get("verdict") or {}).get("verdict") == "fail")]
+    canceled = [x for x in items if x[1].get("state") == "canceled"]
+
+    cards = []
+    for d, m in items:
+        state = m.get("state") or "?"
+        phase, last = last_round_activity(d)
+        alive = job_alive(m.get("pid")) if state == "running" else None
+        verdict = (m.get("verdict") or {}).get("verdict") or "-"
+        cls = ("running" if state == "running" and alive else
+               "verified" if state == "verified" else
+               "failed" if (m.get("outcome") in ("failed", "error", "timeout", "stalled")
+                            or verdict == "fail") else
+               "canceled" if state == "canceled" else "idle")
+        try:
+            c = datetime.fromisoformat(m.get("created"))
+            end = datetime.fromisoformat(m["settled"]) if m.get("settled") else datetime.now(timezone.utc).astimezone()
+            secs = int((end - c).total_seconds())
+        except Exception:
+            secs = 0
+        vcls = "ok" if verdict == "pass" else "bad" if verdict == "fail" else "dead"
+        stcls = ("run" if cls == "running" else "ok" if cls == "verified" else
+                 "bad" if cls == "failed" else "dead")
+        live = "" if alive is None else ('<span class="pulse"></span> ' if alive else "进程已退 · ")
+        mode = m.get("mode") or "dispatch"
+        logs = _mirror_tail(d, a.log_lines)
+        log_html = ""
+        if logs:
+            body = "\n".join(_log_line_html(l) for l in logs)
+            log_html = f"<details><summary>实时日志（最近 {len(logs)} 行）</summary><pre>{body}</pre></details>"
+        cards.append(f"""
+<div class="card {cls}" data-state="{cls}">
+  <div class="row1">
+    <span class="job"><a href="file://{d}">{html_escape(m['job'])}</a></span>
+    <span class="badge {stcls}">{live}{html_escape(state)}</span>
+    <span class="badge {vcls}">verify {html_escape(verdict)}</span>
+    <span class="spacer"></span>
+    <span class="badge dead">{html_escape(mode)}</span>
+  </div>
+  <div class="meta">
+    <span>⏱ {secs // 60:02d}:{secs % 60:02d}</span>
+    <span>轮次 {len(m.get('rounds') or [])}</span>
+    <span>cwd {html_escape(os.path.basename(m.get('cwd') or ''))}</span>
+    <span>session {html_escape((m.get('session_id') or '')[-8:])}</span>
+  </div>
+  <p class="task">{html_escape(brief(m.get('task'), 220))}</p>
+  <div class="now"><b>{html_escape(phase)}</b> · {html_escape(brief(last, 140) or '—')}</div>
+  {log_html}
+</div>""")
+
+    refresh = (f'<meta http-equiv="refresh" content="{a.refresh}">' if a.refresh else "")
+    counts = f"""<div class="chips">
+  <span class="chip run">running <b>{len(running)}</b></span>
+  <span class="chip ok">verified <b>{len(verified)}</b></span>
+  <span class="chip bad">failed/stalled <b>{len(failed)}</b></span>
+  <span class="chip">canceled <b>{len(canceled)}</b></span>
+  <span class="chip">total <b>{len(items)}</b></span>
+</div>"""
+    body = "".join(cards) if cards else '<div class="empty">还没有 worker。派一个：sw run "&lt;任务&gt;" --cwd &lt;项目&gt; --verify "&lt;gate&gt;"</div>'
+    doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">{refresh}
+<title>workers · {len(items)}</title><style>{DASH_CSS}</style>
+<header><h1>Workers</h1>
+<span class="sub">$SW_HOME={html_escape(str(h))} · {now()}{' · 每 %ds 刷新' % a.refresh if a.refresh else ''}</span></header>
+{counts}
+<div class="filters">
+  <button class="on" data-f="all">全部</button>
+  <button data-f="running">进行中</button>
+  <button data-f="verified">已验收</button>
+  <button data-f="failed">失败/卡住</button>
+  <button data-f="canceled">已取消</button>
+</div>
+<div class="grid">{body}</div>
+<footer>worker 由 sw 管理：registry.jsonl / jobs/&lt;job&gt;/r1/{{events.jsonl,mirror.log,result.md}} / verdict.json · 每张卡片点 job id 进目录</footer>
+<script>
+document.querySelectorAll('.filters button').forEach(function(b){{
+  b.onclick = function(){{
+    document.querySelectorAll('.filters button').forEach(function(x){{x.classList.remove('on')}});
+    b.classList.add('on');
+    var f = b.dataset.f;
+    document.querySelectorAll('.card').forEach(function(c){{
+      c.style.display = (f === 'all' || c.dataset.state === f) ? '' : 'none';
+    }});
+  }};
+}});
+</script>
+</html>"""
+    out = Path(a.out).expanduser() if a.out else (h / "dashboard.html")
+    out.write_text(doc, "utf-8")
+    url = None
+    if getattr(a, "serve", False):
+        port = ensure_dashboard_server(h, a.port)
+        url = f"http://127.0.0.1:{port}/{out.name}"
+        print(url)
+    print(str(out))
+    if a.open:
+        subprocess.run(["open", url or str(out)], check=False)
+    return 0
+
+
+
+# ---------------------------------------------------------------- serve（给插件面板用的本地 JSON/静态服务）
+
+def notice_stats(h: Path) -> tuple[int, dict[str, int], dict[str, int]]:
+    """返回（未读总数, 按 owner 的未读数, 按 job 的未读数）。"""
+    total = 0
+    by_owner: dict[str, int] = {}
+    by_job: dict[str, int] = {}
+    for p in (h / "notices").glob("*.jsonl"):
+        n = 0
+        for row in read_jsonl(p):
+            if row.get("read"):
+                continue
+            n += 1
+            j = row.get("job")
+            if j:
+                by_job[j] = by_job.get(j, 0) + 1
+        if n:
+            by_owner[p.stem] = n
+            total += n
+    return total, by_owner, by_job
+
+
+CODEX_HINTS = ("重构", "架构", "设计", "方案", "评审", "疑难", "排查", "根因",
+               "复杂", "跨文件", "迁移", "性能", "bug", "调试")
+WEB_HINTS = ("联网", "搜索", "网页", "查一下", "最新", "文档站", "http", "api 文档")
+
+
+
+# ---------------------------------------------------------------- providers（worker 用哪个 provider/模型）
+
+PROVIDERS = {
+    "deepseek": {"agent": "dsh", "provider": "deepseek-official", "model": "deepseek-flash",
+                 "key": "DEEPSEEK_API_KEY", "note": "官方线路（deepseek-flash）"},
+    "pro": {"agent": "dsh", "provider": "deepseek-official", "model": "deepseek-v4-pro",
+            "key": "DEEPSEEK_API_KEY", "note": "官方 pro（更强）"},
+    "qwen": {"agent": "dsh", "provider": "qwen-token-plan-cn", "model": "deepseek-v4.1-flash",
+             "effort": "high", "key": "QWEN_TOKEN_PLAN_CN_API_KEY", "note": "qwen token-plan 额度"},
+    "opencode": {"agent": "dsh", "provider": "opencode-go", "model": "deepseek-v4.1-flash",
+                 "effort": "high", "key": "OPENCODE_GO_API_KEY", "note": "opencode-go 额度"},
+    "codex": {"agent": "codex", "model": "gpt-6.1-sol", "effort": "high",
+              "key": None, "note": "gpt-6.1-sol（走 ~/.codex/.env 代理）"},
+}
+
+
+def write_provider_overlay(d: Path, name: str, model: str | None = None,
+                           effort: str | None = None) -> str | None:
+    """按 provider 名生成 worker overlay（dsh 引擎用；codex 不需要）。
+
+    model / effort 可覆盖 provider 表里的默认值——这就是 `sw run --model …` 的落地方式。
+    """
+    spec = dict(PROVIDERS.get(name) or {})
+    if not spec or not spec.get("provider"):
+        return None
+    if model:
+        spec["model"] = model
+    if effort:
+        spec["effort"] = effort
+    # opencode-go / qwen 的 flash 只接受 high（其它档位 provider 直接报错）
+    if spec.get("provider") in ("opencode-go", "qwen-token-plan-cn"):
+        spec["effort"] = "high"
+    yml = (
+        "- id: llm-pi-ai\n"
+        "  name: '@deepseek-ai/dsh-llm-pi-ai'\n"
+        "  config:\n"
+        "    providers:\n"
+        f"      {spec['provider']}:\n"
+        f"        apiKeyEnv: {spec['key']}\n"
+        "        models:\n"
+        f"          - id: {spec['model']}\n"
+        f"            name: {spec['model']}\n"
+        "            contextWindow: 1000000\n"
+        "            maxTokens: 384000\n"
+        "            input:\n"
+        "              - text\n"
+        "              - image\n"
+        "- id: agent-default-model\n"
+        "  name: '@deepseek-ai/dsh-agent-default-model'\n"
+        "  config:\n"
+        f"    provider: {spec['provider']}\n"
+        f"    model: {spec['model']}\n"
+    )
+    if spec.get("effort"):
+        yml += f"    reasoningEffort: {spec['effort']}\n"
+    f = d / "overlay.yml"
+    f.write_text(yml, "utf-8")
+    return str(f)
+
+
+def cmd_models(a) -> int:
+    """列出 worker 可用的 provider/模型与凭据状态。"""
+    h = home(a)
+    refs = credential_refs()
+    rows = []
+    for name, spec in PROVIDERS.items():
+        key = spec.get("key")
+        ready = True if not key else (key in refs or bool(os.environ.get(key)))
+        rows.append({"name": name, "agent": spec["agent"], "provider": spec.get("provider"),
+                     "model": spec["model"], "effort": spec.get("effort"),
+                     "key": key, "ready": ready, "note": spec.get("note")})
+    cfg = worker_defaults(h)
+    if a.json:
+        print(json.dumps({"current": cfg, "providers": rows}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{'provider':10} {'引擎':6} {'模型':22} {'档位':6} {'凭据':6} 说明")
+    for r in rows:
+        print(f"{r['name']:10} {r['agent']:6} {r['model']:22} {str(r['effort'] or '-'):6} "
+              f"{'ok' if r['ready'] else '缺失':6} {r['note']}")
+    print(f"\n当前默认：provider={cfg.get('provider') or '(自动)'} agent={cfg['agent']} "
+          f"model={cfg.get('model') or '(自动)'}")
+    return 0
+
+
+def resolve_patch(h: Path, name: str) -> str | None:
+    """把档位名解析成实际存在的 overlay 路径（$SW_HOME → ~/.dsh/workers → 源码树）。"""
+    for base in (h, Path.home() / ".dsh" / "workers",
+                 Path(__file__).resolve().parent.parent / "preset"):
+        cand = base / name
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def auto_tier(task: str) -> tuple[str, str, str]:
+    """按任务文本选档：返回 (tier, agent, patch)。
+
+    默认**一律 dsh**；codex / claude / opencode 只在用户显式
+    `--agent …` 或 `--provider …` 时启用，不做自动升级。
+    """
+    t = task or ""
+    if any(k in t for k in WEB_HINTS):
+        return "fast", "dsh", "worker-fast.yml"
+    return "lean", "dsh", "worker-lean.yml"
+
+
+def _owner_match(candidate: str | None, wanted: str | None) -> bool:
+    if not candidate or not wanted:
+        return False
+    return candidate == wanted or candidate.endswith(wanted) or wanted.endswith(candidate)
+
+
+def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
+                   owner: str | None = None) -> dict:
+    unread_total, unread_by_owner, unread_by_job = notice_stats(h)
+    mine = 0
+    if owner:
+        mine = sum(n for k, n in unread_by_owner.items() if _owner_match(k, owner))
+        unread_by_job = {j: n for j, n in unread_by_job.items()
+                         if any(_owner_match(k, owner) for k in unread_by_owner)}
+    items = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            m = load_meta(d)
+        except SystemExit:
+            continue
+        items.append((d, m))
+    items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+    items = items[:limit]
+    jobs = []
+    for d, m in items:
+        phase, last = last_round_activity(d)
+        state = m.get("state") or "?"
+        try:
+            c = datetime.fromisoformat(m["created"])
+            end = datetime.fromisoformat(m["settled"]) if m.get("settled") else datetime.now(timezone.utc).astimezone()
+            secs = int((end - c).total_seconds())
+        except Exception:
+            secs = 0
+        logs = _mirror_tail(d, log_lines)
+        jobs.append({
+            "job": m["job"], "state": state, "outcome": m.get("outcome"),
+            "verdict": (m.get("verdict") or {}).get("verdict"),
+            "phase": phase, "last": brief(last, 240),
+            "task": brief(m.get("task"), 260),
+            "secs": secs, "rounds": len(m.get("rounds") or []),
+            "mode": m.get("mode") or "dispatch",
+            "cwd": m.get("cwd"), "session": m.get("session_id"),
+            "alive": job_alive(m.get("pid")) if state == "running" else None,
+            "dir": str(d), "logs": logs, "settled": m.get("settled"),
+            "unread": unread_by_job.get(m["job"], 0),
+        })
+    counts = {
+        "running": sum(1 for j in jobs if j["state"] == "running"),
+        "verified": sum(1 for j in jobs if j["state"] == "verified"),
+        "failed": sum(1 for j in jobs if j["outcome"] in ("failed", "error", "timeout", "stalled")
+                      or j["verdict"] == "fail"),
+        "canceled": sum(1 for j in jobs if j["state"] == "canceled"),
+        "total": len(jobs),
+    }
+    return {"ok": True, "ts": now(), "home": str(h), "counts": counts,
+            "unread": {"total": mine if owner else unread_total,
+                       "globalTotal": unread_total, "byOwner": unread_by_owner,
+                       "owner": owner}, "jobs": jobs}
+
+
+def cmd_serve(a) -> int:
+    """本地只读服务：/overview.json（CORS 开放）+ /dashboard.html，供 dsh 内的 Workers 面板轮询。"""
+    h = home(a)
+    pidfile = h / "serve.pid"
+    if a.stop:
+        pid = None
+        if pidfile.exists():
+            try:
+                pid = int(pidfile.read_text().strip())
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                pidfile.unlink()
+            except Exception:
+                pass
+        print(json.dumps({"served": False, "pid": pid}, ensure_ascii=False))
+        return 0
+    if pidfile.exists():
+        try:
+            if job_alive(int(pidfile.read_text().strip())):
+                print(json.dumps({"served": True, "url": f"http://127.0.0.1:{a.port}/",
+                                  "port": a.port, "reused": True}, ensure_ascii=False))
+                return 0
+        except Exception:
+            pass
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (h / "serve.log").open("a", encoding="utf-8")
+    try:
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_serve",
+                              "--port", str(a.port)],
+                             cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                             start_new_session=True, env=env)
+        pidfile.write_text(str(p.pid), "utf-8")
+        time.sleep(0.5)
+    finally:
+        log.close()
+    print(json.dumps({"served": True, "url": f"http://127.0.0.1:{a.port}/",
+                      "overview": f"http://127.0.0.1:{a.port}/overview.json",
+                      "port": a.port, "pid": p.pid}, ensure_ascii=False))
+    return 0
+
+
+
+_LAST_KA = {"t": 0.0}
+
+
+def ensure_agent(h: Path) -> bool:
+    """agent 进程死亡时拉起（与 ensure_patrol 对称）。"""
+    pf = h / "agent.pid"
+    if pf.exists():
+        try:
+            if job_alive(int(pf.read_text().strip())):
+                return False
+        except Exception:
+            pass
+    agent_init_offset(h) if False else None
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (h / "agent.log").open("a", encoding="utf-8")
+    try:
+        pr = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "agent", "_loop",
+                               "--interval", "1"],
+                              cwd=str(h), stdout=log, stderr=log,
+                              stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        pf.write_text(str(pr.pid), "utf-8")
+        return True
+    finally:
+        log.close()
+
+
+def keepalive(h: Path, throttle: float = 60.0) -> None:
+    """只要 serve 活着（面板在用），就顺带保活 patrol 与 agent。"""
+    if time.time() - _LAST_KA["t"] < throttle:
+        return
+    _LAST_KA["t"] = time.time()
+    try:
+        ensure_patrol(h)
+    except Exception:
+        pass
+    try:
+        ensure_agent(h)
+    except Exception:
+        pass
+
+
+def cmd__serve(a) -> int:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    h = home(a)
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, body: bytes, ctype: str):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.end_headers()
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            keepalive(h)
+            if path in ("/overview.json", "/overview"):
+                qs = parse_qs(urlparse(self.path).query)
+                owner = (qs.get("owner") or [None])[0]
+                body = json.dumps(build_overview(h, owner=owner), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+                return
+            if path in ("/", "/dashboard.html", "/index.html"):
+                f = h / "dashboard.html"
+                if not f.exists():
+                    self._send(404, b"dashboard.html missing; run: sw dashboard", "text/plain")
+                    return
+                self._send(200, f.read_bytes(), "text/html; charset=utf-8")
+                return
+            self._send(404, b"not found", "text/plain")
+
+        def log_message(self, fmt, *args):
+            # 访问日志进 serve.log：用来确认页面真的在轮询（而非只是 curl）
+            try:
+                with (h / "serve.log").open("a", encoding="utf-8") as f:
+                    f.write(f"{datetime.now().strftime('%H:%M:%S')} {self.address_string()} {fmt % args}\n")
+            except Exception:
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv.serve_forever()
+    return 0
+
+
+
+# ---------------------------------------------------------------- review / plan（用更聪明的引擎做审查与规划）
+
+def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = None,
+                      sandbox: str = "read-only", timeout: int = 1500) -> dict:
+    """跑一次「只读」agent（codex/claude/dsh），返回最终文本与会话 id。"""
+    meta = {"agent": agent, "cwd": cwd, "model": model, "sandbox": sandbox, "patch": None}
+    cmd = build_headless_cmd(meta, None)
+    if agent in ("codex", "claude", "opencode"):
+        cmd = cmd + [prompt]
+        stdin_arg = subprocess.DEVNULL
+    else:
+        stdin_arg = subprocess.PIPE
+    started = time.time()
+    env_cap = agent_env(meta)
+    proc = subprocess.Popen(cmd, cwd=cwd, stdin=stdin_arg, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", env=env_cap)
+    if stdin_arg is subprocess.PIPE:
+        try:
+            proc.stdin.write(prompt if prompt.endswith("\n") else prompt + "\n")
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    text = ""
+    session = None
+    error = None
+    deadline = time.time() + timeout
+
+    for line in proc.stdout:
+        if time.time() > deadline:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                pass
+            error = "timeout"
+            break
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        t = obj.get("type")
+        if agent == "codex":
+            if t == "thread.started":
+                session = obj.get("thread_id") or session
+            elif t == "item.completed":
+                it = obj.get("item") or {}
+                if it.get("type") == "agent_message":
+                    text = it.get("text") or text
+            elif t in ("error", "turn.failed"):
+                error = obj.get("message") or (obj.get("error") or {}).get("message") or "codex error"
+        elif agent == "opencode":
+            if t == "text":
+                text = (obj.get("part") or {}).get("text") or text
+            session = obj.get("sessionID") or session
+        elif agent == "claude":
+            if t == "result":
+                text = obj.get("result") or text
+                session = obj.get("session_id") or session
+            elif t == "system" and obj.get("subtype") == "init":
+                session = obj.get("session_id") or session
+        else:
+            if t == "session":
+                session = obj.get("sessionId") or session
+            elif t in ("text", "final"):
+                text = obj.get("text") or text
+            elif t == "status" and obj.get("phase") == "turn_end":
+                r = obj.get("reason") or {}
+                if r.get("kind") == "error":
+                    error = (r.get("error") or {}).get("message") or "dsh error"
+
+    try:
+        code = proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        code = proc.wait()
+    stderr = ""
+    try:
+        stderr = (proc.stderr.read() or "")[-3000:]
+    except Exception:
+        pass
+    return {"text": text, "session": session, "error": error, "code": code,
+            "stderr": stderr, "secs": int(time.time() - started)}
+
+
+def _spawn_bg(h: Path, argv: list[str], log_path: Path) -> int:
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = log_path.open("a", encoding="utf-8")
+    try:
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve())] + argv,
+                             cwd=str(h), stdout=log, stderr=log,
+                             stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    finally:
+        log.close()
+    return p.pid
+
+
+def cmd_review(a) -> int:
+    """让更聪明的引擎（默认 codex）对某个 job 的改动做只读审查。"""
+    h = home(a)
+    d = job_dir(h, a.job)
+    if getattr(a, "bg", False):
+        argv = ["review", a.job, "--agent", a.agent or "codex"]
+        if a.prompt:
+            argv += ["--prompt", a.prompt]
+        pid = _spawn_bg(h, argv, d / "review.log")
+        print(json.dumps({"job": a.job, "review": "running", "pid": pid,
+                          "file": str(d / "review.md"), "log": str(d / "review.log")},
+                         ensure_ascii=False))
+        return 0
+    m = load_meta(d)
+    agent = a.agent or "codex"
+    goal = (m.get("task") or "")[:1800]
+    gate = m.get("verify_cmd") or "（未定义）"
+    if a.prompt:
+        prompt = a.prompt
+    else:
+        prompt = (
+            "你是严格的代码 reviewer，只读不改，不要修改任何文件。\n"
+            f"仓库：{m['cwd']}\n\n"
+            f"任务目标：\n{goal}\n\n"
+            f"验收 gate：{gate}\n\n"
+            "请审查当前工作区相对 HEAD 的改动（用 git status / git diff 查看，包含未跟踪的新文件）：\n"
+            "1) 是否真正达成任务目标，逐条对照；\n"
+            "2) 是否存在阻断问题：逻辑错误、遗漏、破坏既有行为、硬编码、越界改动、边界未处理、缺少验证；\n"
+            "3) 每个问题给证据：`文件:行` + 关键片段；\n"
+            "4) 结尾必须单独一行写 `VERDICT: PASS` 或 `VERDICT: FAIL`（有阻断问题即 FAIL）；\n"
+            "   注意：若目录不是 git 仓库，就直接审查目录内文件与目标是否匹配，不要仅因为没有 .git 就判 FAIL。\n"
+            "输出 Markdown，不超过 120 行。"
+        )
+    res = run_agent_capture(agent, m["cwd"], prompt, model=a.model, sandbox="read-only")
+    text = res["text"] or ""
+    fail = re.search(r"VERDICT:\s*FAIL", text, re.I) is not None
+    pass_ = re.search(r"VERDICT:\s*PASS", text, re.I) is not None
+    verdict = "fail" if fail else ("pass" if pass_ else ("unknown" if not res["error"] else "error"))
+    body = (f"# Review by {agent} · {m['job']}\n\n"
+            f"- 生成: {now()}\n- 耗时: {res['secs']}s\n- 会话: {res['session']}\n"
+            f"- 结论: **{verdict.upper()}**\n- exit: {res['code']}"
+            + (f"\n- 错误: {res['error']}" if res["error"] else "")
+            + f"\n\n---\n\n{text}\n")
+    (d / "review.md").write_text(body, "utf-8")
+    m["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
+                    "session": res["session"], "secs": res["secs"]}
+    save_meta(d, m)
+    registry(h, "review", m, agent=agent, verdict=verdict)
+    print(json.dumps({"job": m["job"], "agent": agent, "verdict": verdict,
+                      "file": str(d / "review.md"), "secs": res["secs"],
+                      "session": res["session"], "error": res["error"]}, ensure_ascii=False))
+    return 0 if verdict == "pass" else 1
+
+
+def cmd_plan(a) -> int:
+    """让更聪明的引擎（默认 codex）产出实施计划（只读，不写业务代码）。"""
+    h = home(a)
+    if getattr(a, "bg", False):
+        plans = h / "plans"
+        plans.mkdir(exist_ok=True)
+        out = Path(a.out).expanduser() if a.out else plans / f"{time.strftime('%Y%m%d-%H%M%S')}-plan.md"
+        argv = ["plan", a.goal, "--agent", a.agent or "codex", "--out", str(out)]
+        if a.cwd:
+            argv += ["--cwd", a.cwd]
+        pid = _spawn_bg(h, argv, Path(str(out) + ".log"))
+        print(json.dumps({"plan": str(out), "engine": a.agent or "codex", "state": "running", "pid": pid},
+                         ensure_ascii=False))
+        return 0
+    cwd = str(Path(a.cwd or os.getcwd()).expanduser().resolve())
+    agent = a.agent or "codex"
+    prompt = a.prompt or (
+        "你是架构规划者，只读不改，先读必要文件确认真实现状再动笔。\n"
+        f"仓库：{cwd}\n\n目标：\n{a.goal}\n\n"
+        "输出一份可直接执行的实施计划（Markdown，≤200 行）：\n"
+        "1) 目标与验收标准（可复跑的判定命令）；\n"
+        "2) 按子系统/文件列出改动点，标注新增与修改；\n"
+        "3) 涉及的公共 API、数据结构、迁移影响；\n"
+        "4) 边界条件与失败模式；\n"
+        "5) 测试与验收步骤；\n"
+        "6) 明确假设、风险与不做什么。\n"
+        "不要写代码，不要修改仓库。"
+    )
+    res = run_agent_capture(agent, cwd, prompt, model=a.model, sandbox="read-only")
+    plans = h / "plans"
+    plans.mkdir(exist_ok=True)
+    out = Path(a.out).expanduser() if a.out else plans / f"{time.strftime('%Y%m%d-%H%M%S')}-plan.md"
+    body = (f"# Plan · {now()}\n\n- engine: {agent}\n- cwd: {cwd}\n"
+            f"- 耗时: {res['secs']}s\n- 会话: {res['session']}\n"
+            + (f"- 错误: {res['error']}\n" if res["error"] else "")
+            + f"\n---\n\n{res['text']}\n")
+    out.write_text(body, "utf-8")
+    print(json.dumps({"plan": str(out), "engine": agent, "secs": res["secs"],
+                      "session": res["session"], "chars": len(res["text"]),
+                      "error": res["error"]}, ensure_ascii=False))
+    return 0
+
+
+
+# ---------------------------------------------------------------- agent（事件消费者：settle → review → continue）
+
+PIPELINE_DEFAULTS = {
+    "autoReview": False,           # gate 通过后是否自动跑 codex 审查（有 token 成本，默认关）
+    "reviewAgent": "codex",
+    "autoContinueOnVerifyFail": 1,  # gate 失败自动续跑几次
+    "autoContinueOnReviewFail": 1,  # 审查 FAIL 自动续跑几次
+    "autoContinueOnStall": 0,       # 卡住自动续跑几次（0=只告警）
+    "maxRounds": 3,                 # 一个 job 最多几轮
+}
+
+
+def pipeline_config(h: Path) -> dict:
+    cfg = dict(PIPELINE_DEFAULTS)
+    f = h / "config.json"
+    if f.exists():
+        try:
+            user = (json.loads(f.read_text("utf-8")).get("pipeline") or {})
+            cfg.update({k: v for k, v in user.items() if k in cfg})
+        except Exception:
+            pass
+    return cfg
+
+
+def _pipeline_state(m: dict) -> dict:
+    return m.setdefault("pipeline", {"continued": 0, "history": []})
+
+
+def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
+    """在事件消费者里续跑一个 job（等价于 sw continue）。"""
+    d = h / "jobs" / job
+    if not (d / "meta.json").exists():
+        return False
+    m = load_meta(d)
+    st = _pipeline_state(m)
+    rounds = len(m.get("rounds") or [])
+    cfg = pipeline_config(h)
+    if rounds >= int(cfg.get("maxRounds") or 3):
+        registry(h, "pipeline_skip", m, reason=f"{reason}: maxRounds")
+        return False
+    class A:  # 复用 cmd_continue 的参数形状
+        pass
+    a = A()
+    a.home = str(h)
+    a.job = job
+    a.message = message
+    a.session_id = None
+    st["continued"] = int(st.get("continued") or 0) + 1
+    st["history"].append({"ts": now(), "action": "continue", "reason": reason,
+                          "n": st["continued"]})
+    m["verdict"] = None
+    save_meta(d, m)
+    cmd_continue(a)
+    registry(h, "pipeline_continue", load_meta(d), reason=reason, round=rounds + 1)
+    return True
+
+
+QUOTA_HINTS = ("usage limit", "quota", "rate limit", "insufficient", "余额", "额度")
+
+
+def _is_quota_error(m: dict) -> bool:
+    txt = json.dumps(m.get("result") or {}, ensure_ascii=False) + json.dumps(m.get("rounds") or [], ensure_ascii=False)
+    low = txt.lower()
+    return any(k in low for k in QUOTA_HINTS)
+
+
+def fallback_job(h: Path, d: Path, m: dict) -> bool:
+    """codex 额度耗尽时自动用 qwen 额度重派（同一个任务书/gate/cwd）。"""
+    if m.get("fellback"):
+        return False
+    job = m["job"]
+    task = m.get("task") or ""
+    argv = [sys.executable, str(Path(__file__).resolve()), "run", task,
+            "--cwd", m.get("cwd") or os.getcwd(), "--provider", "qwen",
+            "--owner", m.get("owner") or "main"]
+    if m.get("verify_cmd"):
+        argv += ["--verify", m["verify_cmd"]]
+    if m.get("timeout"):
+        argv += ["--timeout", str(m["timeout"])]
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (h / "fallback.log").open("a", encoding="utf-8")
+    try:
+        subprocess.Popen(argv, cwd=m.get("cwd") or str(h), stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    finally:
+        log.close()
+    m["fellback"] = {"ts": now(), "from": m.get("agent"), "to": "qwen", "job": job}
+    save_meta(d, m)
+    registry(h, "fallback", m, reason="quota", to="qwen")
+    emit_notice(h, d, m)
+    return True
+
+
+def handle_event(h: Path, ev: dict, cfg: dict) -> None:
+    """一条 registry 事件的处置规则。幂等：重复事件不会重复动作。"""
+    job = ev.get("job")
+    kind = ev.get("event")
+    if not job or kind not in ("settle", "reaped", "review", "stalled"):
+        return
+    d = h / "jobs" / job
+    if not (d / "meta.json").exists():
+        return
+    m = load_meta(d)
+    st = _pipeline_state(m)
+    verdict = (m.get("verdict") or {}).get("verdict")
+
+    # 守卫 1：只处理新鲜事件（15 分钟内），避免迟到的旧事件重新触发动作
+    ets = ev.get("ts")
+    if ets:
+        try:
+            if time.time() - datetime.fromisoformat(ets).timestamp() > 900:
+                return
+        except Exception:
+            pass
+    # 守卫 2：状态必须已经落地，且该轮确实结束
+    if kind in ("settle", "review") and m.get("state") not in ("settled", "verified"):
+        return
+
+    if kind in ("reaped", "stalled"):
+        rounds = len(m.get("rounds") or [])
+        if int(cfg.get("autoContinueOnStall") or 0) > 0 and rounds < int(cfg.get("maxRounds") or 3):
+            _continue_job(h, job, "上一轮进程失联（stalled）。请先 `sw log` 判读自己的最后状态，然后继续完成任务并回复 DONE。",
+                          "stalled")
+        else:
+            emit_notice(h, d, m)
+        return
+
+    if kind == "settle":
+        # 额度类失败：自动换 qwen 额度重派，不打扰用户
+        if m.get("outcome") in ("failed", "error") and agent_of(m) == "codex" and _is_quota_error(m):
+            if fallback_job(h, d, m):
+                return
+        if m.get("outcome") != "ok" or verdict == "fail":
+            if int(cfg.get("autoContinueOnVerifyFail") or 0) > 0 and \
+                    int(st.get("continued") or 0) < int(cfg.get("autoContinueOnVerifyFail") or 0):
+                v = load_json(d / "verdict.json") or {}
+                diff = f"gate 未过：`{v.get('cmd')}` exit={v.get('exit')}；stderr={brief(v.get('stderr_tail'), 400)}"
+                _continue_job(h, job, f"验收失败，请修正后只回复 DONE。\n\n{diff}", "verify_fail")
+            else:
+                emit_notice(h, d, m)
+            return
+
+        # gate 通过 → 自动审查（幂等：已有 review 就跳过）
+        if cfg.get("autoReview") and not m.get("review"):
+            agent = cfg.get("reviewAgent") or "codex"
+            registry(h, "pipeline_review_start", m, agent=agent)
+            class R:
+                pass
+            r = R()
+            r.home = str(h); r.job = job; r.agent = agent
+            r.model = None; r.effort = None; r.prompt = None
+            try:
+                cmd_review(r)
+            except SystemExit:
+                pass
+            m2 = load_meta(d)
+            rv = (m2.get("review") or {}).get("verdict")
+            if rv == "fail" and int(cfg.get("autoContinueOnReviewFail") or 0) > 0 and \
+                    int(st.get("continued") or 0) < int(cfg.get("autoContinueOnReviewFail") or 0):
+                body = ""
+                rf = d / "review.md"
+                if rf.exists():
+                    body = brief(rf.read_text("utf-8", errors="replace").split("---")[-1], 1200)
+                _continue_job(h, job,
+                              f"codex 审查未通过（VERDICT: FAIL），请按下面问题逐条修复后只回复 DONE。\n\n{body}",
+                              "review_fail")
+            else:
+                emit_notice(h, d, load_meta(d))
+        return
+
+
+def load_json(p: Path):
+    try:
+        return json.loads(p.read_text("utf-8"))
+    except Exception:
+        return None
+
+
+def agent_init_offset(h: Path) -> int:
+    """首次启动把 offset 定位到 registry 末尾：只处理今后的事件，绝不回放历史。"""
+    f = h / "agent.offset"
+    reg = h / "registry.jsonl"
+    size = reg.stat().st_size if reg.exists() else 0
+    f.write_text(str(size), "utf-8")
+    return size
+
+
+def agent_tick(h: Path, interval: float = 1.0) -> int:
+    """增量读 registry.jsonl，逐条交给 handle_event。"""
+    off_file = h / "agent.offset"
+    reg = h / "registry.jsonl"
+    off = 0
+    if off_file.exists():
+        try:
+            off = int(off_file.read_text().strip() or 0)
+        except Exception:
+            off = 0
+    n = 0
+    if reg.exists():
+        size = reg.stat().st_size
+        if off > size:      # 被裁剪或重建
+            off = 0
+        with reg.open("rb") as f:
+            f.seek(off)
+            data = f.read()
+        if data:
+            cfg = pipeline_config(h)
+            for line in data.split(b"\n"):
+                line = line.strip()
+                if not line.startswith(b"{"):
+                    continue
+                try:
+                    ev = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                try:
+                    handle_event(h, ev, cfg)
+                except Exception as e:
+                    append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": repr(e),
+                                                        "job": ev.get("job")})
+                n += 1
+            off_file.write_text(str(off + len(data)), "utf-8")
+    return n
+
+
+def cmd_agent(a) -> int:
+    h = home(a)
+    pidfile = h / "agent.pid"
+    if a.action == "stop":
+        pid = None
+        if pidfile.exists():
+            try:
+                pid = int(pidfile.read_text().strip())
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                pidfile.unlink()
+            except Exception:
+                pass
+        print(json.dumps({"agent": "stopped", "pid": pid}, ensure_ascii=False))
+        return 0
+    if a.action == "status":
+        pid = None
+        if pidfile.exists():
+            try:
+                pid = int(pidfile.read_text().strip())
+            except Exception:
+                pass
+        alive = job_alive(pid)
+        last = read_jsonl(h / "pipeline.jsonl")[-3:]
+        print(json.dumps({"agent": "running" if alive else "stopped", "pid": pid,
+                          "pipeline": pipeline_config(h), "recent": last},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if a.action == "tick":
+        n = agent_tick(h)
+        print(json.dumps({"processed": n}, ensure_ascii=False))
+        return 0
+    if a.action == "_loop":
+        while True:
+            try:
+                agent_tick(h)
+            except Exception as e:
+                append_jsonl(h / "pipeline.jsonl", {"ts": now(), "loop_error": repr(e)})
+            time.sleep(a.interval)
+    # start
+    if job_alive(patrol_pid(h)) is False and False:
+        pass
+    old = None
+    if pidfile.exists():
+        try:
+            old = int(pidfile.read_text().strip())
+        except Exception:
+            old = None
+    if old and job_alive(old):
+        print(json.dumps({"agent": "running", "pid": old, "reused": True}, ensure_ascii=False))
+        return 0
+    agent_init_offset(h)          # 关键：首次启动只处理新事件
+    env = launch_env()
+    env["SW_HOME"] = str(h)
+    log = (h / "agent.log").open("a", encoding="utf-8")
+    try:
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "agent", "_loop",
+                              "--interval", str(a.interval)],
+                             cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                             start_new_session=True, env=env)
+        pidfile.write_text(str(p.pid), "utf-8")
+    finally:
+        log.close()
+    print(json.dumps({"agent": "running", "pid": p.pid, "interval": a.interval,
+                      "pipeline": pipeline_config(h)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_prune(a) -> int:
+    """只删除 canceled 或超龄的 job 目录，防止 Registry 无限增长。"""
+    h = home(a)
+    cutoff = time.time() - a.days * 86400
+    gone = []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir():
+            continue
+        meta = load_meta(d) if (d / "meta.json").exists() else {}
+        if meta.get("state") == "canceled" or d.stat().st_mtime < cutoff:
+            if a.dry_run:
+                gone.append(meta.get("job") or d.name)
+            else:
+                shutil.rmtree(d)
+                gone.append(meta.get("job") or d.name)
+    print(json.dumps({"pruned": gone, "dry_run": bool(a.dry_run)}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_config(a) -> int:
+    """查看/设置 worker 默认值：sw config set worker.agent codex"""
+    h = home(a)
+    if a.action in ("set", "unset"):
+        val = None if a.action == "unset" else a.value
+        if a.action == "set" and a.value is None:
+            die("usage: sw config set <key> <value>")
+        num = None
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "false"):
+                num = (low == "true")
+            elif low.lstrip("-").isdigit():
+                num = int(low)
+        update_config(h, a.key, num if num is not None else val)
+    cfgp = h / "config.json"
+    data = {}
+    if cfgp.exists():
+        try:
+            data = json.loads(cfgp.read_text("utf-8"))
+        except Exception:
+            pass
+    print(json.dumps({"config": str(cfgp), "worker": worker_defaults(h),
+                      "perAgent": {a: worker_defaults(h, a) for a in
+                                   ("dsh", "codex", "claude", "opencode")},
+                      "patrol": (data.get("patrol") or {}),
+                      "workerPatch": data.get("workerPatch")}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_doctor(a) -> int:
+    h = home(a)
+    dsh = shutil.which("dsh")
+    refs = credential_refs()
+    patch = default_patch(h)
+    prof = os.environ.get("DSH_PROFILE", "(none)")
+    info = {
+        "home": str(h),
+        "dsh": dsh,
+        "dsh_profile": prof,
+        "worker_patch": patch,
+        "worker_patch_exists": bool(patch and Path(patch).exists()),
+        "credentials": sorted(refs),
+        "env_keys": [k for k in ("DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY",
+                                 "QWEN_TOKEN_PLAN_CN_API_KEY") if os.environ.get(k)],
+        "jobs": len([p for p in (h / "jobs").iterdir() if p.is_dir()]) if (h / "jobs").exists() else 0,
+        "registry_lines": len(read_jsonl(h / "registry.jsonl")),
+        "python": sys.version.split()[0],
+    }
+    ok = bool(dsh) and bool(refs or info["env_keys"])
+    info["ok"] = ok
+    info["hint"] = "sw dispatch \"<task>\" --cwd <workspace> --verify \"<test cmd>\"" if ok else \
+        "dsh 不在 PATH 或没有可用 API key refs"
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="sw", description="dsh supervisor/worker 派发·监督·验收")
+    p.add_argument("--home", default=None, help="状态根目录（默认 ~/.dsh/workers 或 $SW_HOME）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_):
+        sp = sub.add_parser(name, help=help_)
+        sp.set_defaults(func=fn)
+        return sp
+
+    sp = add("dispatch", cmd_dispatch, "派发一个 worker（后台 dsh headless 进程 + Registry 登记）")
+    sp.add_argument("task", help="worker 任务文本")
+    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode"], default=None)
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--effort", default=None, help="思考档位（codex: model_reasoning_effort）")
+    sp.add_argument("--sandbox", default=None, choices=["read-only", "workspace-write", "danger-full-access"])
+    sp.add_argument("--cwd", default=None, help="worker 工作目录（项目根）")
+    sp.add_argument("--owner", default=None, help="主会话 id（默认 $DSH_SESSION_ID）")
+    sp.add_argument("--target", default=None, help="通知目标会话 id（默认同 owner）")
+    sp.add_argument("--job", default=None, help="自定义 job id")
+    sp.add_argument("--patch", default=None, help="worker 配置 overlay（默认 config.json/worker-dsf-high.yml）")
+    sp.add_argument("--verify", default=None, help="验收命令（settled 后自动复跑）")
+    sp.add_argument("--expect", action="append", default=None, help="验收产物 glob，可重复")
+    sp.add_argument("--timeout", type=int, default=0, help="worker 超时秒数（0=不限）")
+
+    sp = add("run", cmd_run, "前台跑 worker（放进 dsh 后台 job：面板可见 + 完成自动通知 + job_output 取结果）")
+    sp.add_argument("task", help="worker 任务文本")
+    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode"], default=None,
+                    help="worker 引擎：dsh headless / codex exec / claude -p / opencode run")
+    sp.add_argument("--model", default=None, help="引擎模型（codex: -m，claude: --model）")
+    sp.add_argument("--effort", default=None, help="思考档位（codex: model_reasoning_effort）")
+    sp.add_argument("--provider", default=None, choices=list(PROVIDERS),
+                    help="用哪条 provider 额度：deepseek / qwen / opencode / codex（sw models 看全部）")
+    sp.add_argument("--sandbox", default=None, choices=["read-only", "workspace-write", "danger-full-access"],
+                    help="codex 沙箱级别（默认 workspace-write）")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--target", default=None)
+    sp.add_argument("--job", default=None)
+    sp.add_argument("--patch", default=None)
+    sp.add_argument("--verify", default=None)
+    sp.add_argument("--expect", action="append", default=None)
+    sp.add_argument("--timeout", type=int, default=0)
+    sp.add_argument("--quiet", action="store_true", help="不把 worker 的实时动静打到 stdout")
+
+    sp = add("_run", cmd__run, "(内部) 启动器：跑一轮 headless")
+    sp.add_argument("--job", required=True)
+    sp.add_argument("--round", type=int, required=True)
+    sp.add_argument("--session-id", default=None)
+
+    sp = add("list", cmd_list, "列出 job")
+    sp.add_argument("--state", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--limit", type=int, default=30)
+
+    sp = add("status", cmd_status, "单个 job 状态")
+    sp.add_argument("job")
+
+    sp = add("log", cmd_log, "worker 事件流")
+    sp.add_argument("job")
+    sp.add_argument("-n", type=int, default=40)
+    sp.add_argument("--follow", action="store_true")
+    sp.add_argument("--timeout", type=int, default=0)
+
+    sp = add("wait", cmd_wait, "阻塞直到 settled（tool-jobs 完成通知）")
+    sp.add_argument("jobs", nargs="+")
+    sp.add_argument("--timeout", type=int, default=0)
+
+    sp = add("inbox", cmd_inbox, "读完成通知（--mode followup|inject，--ack 标记已读）")
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--mode", choices=["followup", "inject"], default=None)
+    sp.add_argument("--peek", action="store_true")
+    sp.add_argument("--ack", action="store_true")
+
+    sp = add("suggest", cmd_suggest, "打印 followup / inject 两种投递模板")
+    sp.add_argument("job")
+
+    sp = add("notify", cmd_notify, "手动补一条完成通知")
+    sp.add_argument("job")
+    sp.add_argument("--mode", choices=["followup", "inject"], default="followup")
+    sp.add_argument("--target", default=None)
+
+    sp = add("continue", cmd_continue, "用 Worker session ID 续跑（验收失败补救）")
+    sp.add_argument("job")
+    sp.add_argument("message")
+    sp.add_argument("--session-id", default=None)
+
+    sp = add("verify", cmd_verify, "验收：复跑测试/检查产物")
+    sp.add_argument("job")
+    sp.add_argument("--cmd", default=None)
+    sp.add_argument("--expect", action="append", default=None)
+
+    sp = add("dashboard", cmd_dashboard, "生成 HTML 看板（浏览器/dsh 侧栏直接看所有 worker）")
+    sp.add_argument("--out", default=None, help="输出路径，默认 $SW_HOME/dashboard.html")
+    sp.add_argument("--refresh", type=int, default=2, help="自动刷新秒数，0=不刷新")
+    sp.add_argument("--limit", type=int, default=60)
+    sp.add_argument("--open", action="store_true", help="生成后用默认浏览器打开")
+    sp.add_argument("--log-lines", type=int, default=10, help="每张卡片内嵌多少行实时日志")
+    sp.add_argument("--serve", action="store_true", help="同时起本地静态服务（给 dsh 侧栏浏览器常驻用）")
+    sp.add_argument("--port", type=int, default=8765)
+
+    sp = add("ps", cmd_ps, "全局一行视图：所有 job 的 state/phase/最近动作")
+    sp.add_argument("--state", default=None, help="只列这些状态（逗号分隔）")
+    sp.add_argument("--json", action="store_true")
+
+    sp = add("progress", cmd_progress, "某个 job 的 patrol 进度历史")
+    sp.add_argument("job")
+    sp.add_argument("-n", type=int, default=20)
+
+    sp = add("serve", cmd_serve, "本地只读服务：/overview.json + /dashboard.html（给 dsh 内面板轮询）")
+    sp.add_argument("--port", type=int, default=8766)
+    sp.add_argument("--stop", action="store_true")
+
+    sp = add("_serve", cmd__serve, "(内部) 服务进程")
+    sp.add_argument("--port", type=int, default=8766)
+
+    sp = add("config", cmd_config, "查看/设置 worker 默认引擎、模型、档位")
+    sp.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
+    sp.add_argument("key", nargs="?", default=None)
+    sp.add_argument("value", nargs="?", default=None)
+
+    sp = add("models", cmd_models, "列出 worker 可用的 provider/模型与凭据状态")
+    sp.add_argument("--json", action="store_true")
+
+    sp = add("review", cmd_review, "用 codex/claude 对某个 job 的改动做只读审查")
+    sp.add_argument("job")
+    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode"], default="codex")
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--effort", default=None)
+    sp.add_argument("--prompt", default=None, help="覆盖默认审查提示")
+    sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐：审查常要 1-3 分钟）")
+
+    sp = add("plan", cmd_plan, "用 codex/claude 做规划，产出计划文档")
+    sp.add_argument("goal")
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode"], default=None)
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--effort", default=None)
+    sp.add_argument("--prompt", default=None)
+    sp.add_argument("--out", default=None)
+    sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐）")
+
+    sp = add("agent", cmd_agent, "事件消费者：settle → 自动 review → 失败自动 continue（定时只做兜底）")
+    sp.add_argument("action", choices=["start", "stop", "status", "tick", "_loop"], nargs="?", default="status")
+    sp.add_argument("--interval", type=float, default=1.0)
+
+    sp = add("reap", cmd_reap, "收尾「进程已死但状态还在 running」的 job")
+    sp.add_argument("--reason", default="manual reap")
+
+    sp = add("patrol", cmd_patrol, "定时巡检守护：start/stop/status/tick（dispatch 会自动拉起）")
+    sp.add_argument("action", choices=["start", "stop", "status", "tick", "_loop"])
+    sp.add_argument("--interval", type=int, default=PATROL_INTERVAL)
+    sp.add_argument("--stall", type=int, default=PATROL_STALL)
+
+    sp = add("brief", cmd_brief, "一行进度（不阻塞，适合随时回答「到哪了」）")
+    sp.add_argument("job")
+    sp.add_argument("--json", action="store_true")
+
+    sp = add("cancel", cmd_cancel, "终止 worker")
+    sp.add_argument("job")
+
+    sp = add("prune", cmd_prune, "清理旧 job")
+    sp.add_argument("--days", type=float, default=7)
+    sp.add_argument("--dry-run", action="store_true")
+
+    add("doctor", cmd_doctor, "环境自检")
+
+    a = p.parse_args(argv)
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130)

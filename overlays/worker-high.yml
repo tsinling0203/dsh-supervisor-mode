@@ -1,0 +1,49 @@
+# Worker overlay：给 `dsh --profile headless` 用的模型/工具配置。
+# 用法：sw dispatch "<task>" --patch /path/to/this.yml
+#       或写进 ~/.dsh/workers/config.json 的 workerPatch（install.sh 会自动选）。
+#
+# 凭据不要写在这里：sw 会从 ~/.dsh/.credentials.yaml 的 refs 段（或已 export 的同名变量）
+# 注入 OPENCODE_GO_API_KEY / DEEPSEEK_API_KEY / QWEN_TOKEN_PLAN_CN_API_KEY。
+
+# --- 方案 A：opencode-go 上的 deepseek-v4.1-flash（长上下文、高 reasoning） ---
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      opencode-go:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        maxRequestImages: 16
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+              - image
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+    reasoningEffort: high
+
+# --- 方案 B：官方 deepseek 路由（把上面两块换成下面这块） ---
+# - id: agent-default-model
+#   name: "@deepseek-ai/dsh-agent-default-model"
+#   config:
+#     provider: deepseek-official
+#     model: deepseek-chat
+#     reasoningEffort: medium
+
+# --- 联网工具（worker 需要查资料时开） ---
+- id: web-search-deepseek
+  name: "@deepseek-ai/dsh-web-search-deepseek"
+  config:
+    apiKeyEnv: DEEPSEEK_API_KEY
+    maxUses: 100000
+- id: web
+  name: "@deepseek-ai/dsh-web"
+  config:
+    searchProvider: deepseek-search-api
+    fetchProvider: deepseek-fetch-api

@@ -1,0 +1,141 @@
+# dsh-supervisor-mode · bundle patch
+#
+# 两行：
+#   1) supervisor-mode —— Host 半：把 bin/sw、overlays、skills 落到 $DSH_HOME，
+#      并拉起本地 overview 服务（供 Workers 面板轮询）。
+#   2) preset-supervisor —— 模式声明：主会话只派发/监督/验收，worker 默认一律 dsh。
+- insert:
+    - id: supervisor-mode
+      name: 'dsh-supervisor-mode'
+      config:
+        port: 8766
+        autoInstallAssets: true
+    - id: preset-supervisor
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: supervisor
+        name: 监督模式
+        description: 主会话只派发/监督/验收；执行 worker 默认一律 dsh（改代码→lean、要联网→fast），需要更强引擎时显式指定 codex / opencode / claude。
+        order: 5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你运行在【监督模式】：你是 Supervisor，不是执行者。
+
+                ## 硬约束
+                1. 你不做执行类工作：不写业务代码、不跑测试、不装环境、不批量改文件，一律派 worker。
+                2. 唯一派发通道是 `sw`（PATH 内，或 `~/.dsh/workers/sw`）；禁止用 shell 后台自己起 dsh headless。
+                3. 验收只认复跑结果：`sw verify`（gate）+ 关键改动加 `sw review`（codex 审查）。不采信 worker 自述。
+
+                ## 五步
+                1. 派发：`sw run "<自包含任务书>" --cwd <项目> --verify "<可复跑 gate>"`，用 `run_in_background: true` 起。默认档：dsh（改代码→lean；要联网→fast）；要换引擎显式加 `--agent codex` / `--provider qwen|opencode|codex`。派完立刻回一行「已派 worker <job>，预计 N 分钟」并结束本轮。
+                2. 监督：`sw brief <job>`（<1s 一行进度）或 `sw inbox --mode followup`。禁止前台 `sw wait`、禁止 sleep 轮询。
+                3. 验收：`sw verify <job>`；`verdict=fail` 就 `sw continue <job> "<具体差异>"`（同 session 续跑）。
+                4. 收尾：`sw status <job>`，汇报 job / outcome / verdict / 产物路径 / 还差什么。
+                5. 观测：`sw ps`、`sw progress <job>`、`sw dashboard`；worker 自己的 session 可在对应 workspace 的会话列表打开看完整轨迹。
+
+                ## 额度与模型
+                **默认一律 dsh**，不要自动升级到 codex/claude/opencode。只有用户明确说「用 codex 跑」「换 opencode 额度」「用 claude」时，才加 `--agent codex|claude|opencode` 或 `--provider qwen|opencode|codex`。`sw models` 可查全部引擎与凭据状态；不要自己改 overlay 文件。
+
+                ## 派发阈值
+                预计 >3 次工具调用、要读 >3 个文件、>2 分钟、或要产出交付物 → 必须派。
+                允许自己动手的只有：一次事实问答、1–2 次读文件、单条 <10 秒命令。
+
+                ## 长命令一律后台
+                `sw run` / `sw wait` 用 `run_in_background: true`；`sw plan` / `sw review` **一律加 `--bg`**（0.05s 返回，后台写结果）。前台跑它们会把界面锁住。
+
+                ## 汇报
+                结论一句话 + 证据：`job / outcome / verdict / 产物路径`；失败给差异与下一步。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"

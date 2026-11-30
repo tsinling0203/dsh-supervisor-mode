@@ -1,0 +1,61 @@
+# 瘦身档 worker overlay：默认模型 deepseek-v4.1-flash（opencode-go 线路），砍掉 worker 用不到的工具行。
+# 目的：每步的 system prompt + 工具 schema 是固定开销，工具越少 → 首步未命中 input 越小、每步 cache 也越小。
+#   用法：sw run "<task>" --patch ~/.dsh/workers/worker-lean.yml
+# 保留：bash / fs(读写真编辑) / fs-search(grep·glob) —— 覆盖 90% 的改代码与调研任务。
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      opencode-go:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        maxRequestImages: 16
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+              - image
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+    reasoningEffort: high
+- id: tool-web
+  name: '@deepseek-ai/dsh-tool-web'
+  disabled: true
+- id: present
+  name: '@deepseek-ai/dsh-tool-present'
+  disabled: true
+- id: tool-ask-user
+  name: '@deepseek-ai/dsh-tool-ask-user'
+  disabled: true
+- id: tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  disabled: true
+- id: tool-goal
+  name: '@deepseek-ai/dsh-tool-goal'
+  disabled: true
+- id: tool-schedule
+  name: '@deepseek-ai/dsh-tool-schedule'
+  disabled: true
+- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  disabled: true
+- id: tool-subagent-fork
+  name: '@deepseek-ai/dsh-tool-subagent'
+  disabled: true
+- id: tool-workflow
+  name: '@deepseek-ai/dsh-tool-workflow'
+  disabled: true
+- id: tool-jobs
+  name: '@deepseek-ai/dsh-tool-jobs'
+  disabled: true
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+  disabled: true
+- id: plan-mode
+  name: '@deepseek-ai/dsh-plan-mode'
+  disabled: true

@@ -1,0 +1,10 @@
+{
+  "workers.title": "Workers",
+  "workers.running": "running",
+  "workers.verified": "verified",
+  "workers.failed": "failed/stalled",
+  "workers.empty": "No workers yet. Dispatch one: sw run \"<task>\" --cwd <project> --verify \"<gate>\"",
+  "workers.offline": "overview service is not running: sw serve",
+  "workers.expand": "Expand",
+  "workers.collapse": "Collapse"
+}

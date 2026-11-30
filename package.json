@@ -1,0 +1,100 @@
+{
+  "name": "dsh-supervisor-mode",
+  "version": "1.0.1",
+  "description": "监督模式：你验收，它执行。DSH 预设 + sw CLI + Workers 面板——主会话只做派发·监督·验收，执行交给独立 worker 进程（dsh / codex / opencode / claude），每个任务都要过可复跑的 gate。",
+  "type": "module",
+  "main": "lib/index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "sw": "bin/sw"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "overlays",
+    "skills",
+    "docs",
+    "scripts",
+    "locale",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "NOTICE.md",
+    "CONTRIBUTORS.md",
+    "CHANGELOG.md",
+    "AGENTS.md"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-preset",
+    "agent-preset",
+    "supervisor",
+    "worker",
+    "orchestration",
+    "subagent",
+    "codex",
+    "opencode",
+    "claude",
+    "监督模式",
+    "worker 编排"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tsinling0203/dsh-supervisor-mode.git"
+  },
+  "homepage": "https://github.com/tsinling0203/dsh-supervisor-mode#readme",
+  "bugs": {
+    "url": "https://github.com/tsinling0203/dsh-supervisor-mode/issues"
+  },
+  "author": {
+    "name": "tsinling0203",
+    "url": "https://github.com/tsinling0203"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    },
+    "install": {
+      "preferred": "tarball",
+      "tarball": "https://github.com/tsinling0203/dsh-supervisor-mode/releases/download/v1.0.1/dsh-supervisor-mode-1.0.1.tgz",
+      "git": "https://github.com/tsinling0203/dsh-supervisor-mode.git"
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.1 <0.3.0",
+      "profiles": [
+        "desktop",
+        "web"
+      ],
+      "python": ">=3.9"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

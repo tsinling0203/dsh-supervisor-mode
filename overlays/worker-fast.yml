@@ -1,0 +1,38 @@
+# 快档 worker overlay：deepseek-v4.1-flash + web 工具，适合需要联网/查文档的调研类任务。
+#   用法：sw dispatch "<task>" --patch ~/.dsh/workers/worker-fast.yml
+# 适合：探索/调研/清单/搬运/生成预览页这类"步数多、每步不深"的活。
+# 不适合：复杂设计、疑难调试（那些用默认 high 档，见 worker-high.yml）。
+#
+# 注意：opencode-go/deepseek-v4.1-flash 只认 high，配 medium/off 会直接
+#       UNSUPPORTED_REASONING_EFFORT 失败——所以快档走另一条 route，而不是调档位。
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      opencode-go:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        maxRequestImages: 16
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+              - image
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+    reasoningEffort: high
+- id: web-search-deepseek
+  name: '@deepseek-ai/dsh-web-search-deepseek'
+  config:
+    apiKeyEnv: DEEPSEEK_API_KEY
+    maxUses: 100000
+- id: web
+  name: '@deepseek-ai/dsh-web'
+  config:
+    searchProvider: deepseek-search-api
+    fetchProvider: deepseek-fetch-api

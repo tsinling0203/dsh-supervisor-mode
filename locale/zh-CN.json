@@ -1,0 +1,10 @@
+{
+  "workers.title": "Workers",
+  "workers.running": "进行中",
+  "workers.verified": "已验收",
+  "workers.failed": "失败/卡住",
+  "workers.empty": "还没有 worker。派一个：sw run \"<任务>\" --cwd <项目> --verify \"<gate>\"",
+  "workers.offline": "overview 服务未启动：sw serve",
+  "workers.expand": "展开",
+  "workers.collapse": "收起"
+}

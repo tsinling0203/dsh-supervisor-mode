@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax checks
+        run: |
+          node --check lib/index.js
+          node -e "new Function(require('fs').readFileSync('client.js','utf8'))"
+          node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"
+      - name: Python syntax (3.9 compatible)
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib
+          src = pathlib.Path("bin/sw").read_text(encoding="utf-8")
+          ast.parse(src)
+          print("bin/sw parses OK")
+          PY
+      - name: Pack tarball
+        run: npm pack --ignore-scripts
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.tgz"
+          generate_release_notes: true
