@@ -1,267 +1,181 @@
-# 监督模式 · dsh-supervisor-mode
+# dsh-supervisor-mode
 
-> **你验收，它执行。**
-> 给 DeepSeek Harness 加一个「只派活、不亲自干活」的主会话模式：
-> 主会话负责**对话、派发、监督、验收**，真正的执行交给独立进程里的 worker
-> （dsh headless / codex / opencode / agy / claude）。
+**在 DeepSeek Harness 中派发独立 worker，跟踪执行过程，用可复跑的命令验收结果。**
 
-**中文** · [English](README.en.md) · [安装](docs/INSTALLATION.md) · [命令](docs/COMMANDS.md) · [架构](docs/architecture.md) · [FAQ](docs/FAQ.md)
+[English](README.en.md) · [安装](#安装) · [快速开始](#快速开始) · [命令参考](docs/COMMANDS.md) · [常见问题](docs/FAQ.md)
 
-<img src="docs/shots/architecture.svg" alt="架构图" width="100%">
+监督模式让主会话负责理解需求、派发任务、监督进度和验收。代码修改、测试和其他执行工作交给独立进程中的 worker，可使用 DSH、Codex、OpenCode、Antigravity 或 Claude。
 
-```mermaid
-flowchart LR
-  U([用户]) -->|需求| S["主会话 Supervisor<br/>派发 · 监督 · 验收"]
-  S -->|"sw run（后台 job）"| W["Worker 进程<br/>dsh / codex / opencode / agy / claude"]
-  W -->|"events / mirror / result"| R[("~/.dsh/workers<br/>证据落盘")]
-  R -->|"settle"| S
-  S -->|"sw verify（复跑 gate）"| G{"gate 通过?"}
-  G -->|"fail：sw continue 续跑"| W
-  G -->|"pass"| S
-  S -->|"job / outcome / verdict / 产物"| U
-```
+![任务看板，展示任务状态、验收结果、执行轮次和最近日志](docs/shots/workers-dashboard.png)
 
+*HTML 任务看板，使用演示数据。DSH 内也可通过对话标题栏的 Workers 按钮查看任务面板。*
 
-一句话说清它是什么：**一个预设 + 一个 CLI + 一个面板**，把「我让它做 → 它说做完了」变成
-「派出去 → 有进度 → 有 gate 证据 → 没过就续跑 → 过了才收」。
-
-worker 有**自己的进程、自己的会话、自己的 cwd**；每个任务都必须过一个**可复跑的 gate**
-（`verdict.json`），关键改动再加一道**只读代码审查**（`VERDICT: PASS/FAIL`）。
-失败不重来——用 worker 自己的 session/thread 续跑。
-
----
-
-## Workers 面板
-
-![Workers 面板](docs/shots/workers-dashboard.png)
-
-对话标题栏右侧一个 `Workers` 按钮：running / verified / failed 计数、每个 job 的耗时与验收结论、
-最近几行实时日志（`[think]` / `[tool]` / `[result]` / `[say]`）。点 job 进目录，看完整证据。
-
-## 为什么需要它
-
-| 痛点 | 监督模式怎么解 |
-|---|---|
-| 长任务把主会话上下文撑爆，越跑越慢越贵 | worker 独立会话，主会话上下文不增长 |
-| “它说做完了”，但你没证据 | 每个 job 必须过 **gate（可复跑命令）**，产出 `verdict.json` |
-| 失败只能重来一遍 | `sw continue` 用 worker 自己的 session/thread **续跑修复** |
-| 并行干活要开一堆窗口 | 一个会话派 N 个 worker，实际耗时约等于最慢那一路 |
-| 关掉对话就前功尽弃 | `sw dispatch`（detached）关掉会话仍继续；`sw run` 走 DSH job，面板可见 |
-| 不知道 worker 在干什么 | `[think]/[tool]/[result]/[say]` 实时日志 + Workers 面板 + 完整会话可点开 |
-
----
+- **独立执行**。每个 worker 有独立进程与会话，按 `--cwd` 在指定目录工作，执行日志单独保存。
+- **可复跑验收**。通过 `--verify` 指定验收命令，worker 结束后自动执行，结果写入 `verdict.json`。
+- **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
+- **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
 
 ## 安装
 
-### 方式一：本地 bundle 安装（推荐，源码目录）
+需要 DSH `>=0.2.1-rc.1 <0.3.0`（desktop / web profile）、Python `>=3.9` 和 Node.js `>=18`。CLI 使用 Python 标准库。macOS / Linux 已验证，Windows 尚未验证。
+
+### 安装到 DSH
+
+克隆仓库，并取得本机目录的绝对路径。
 
 ```bash
 git clone https://github.com/tsinling0203/dsh-supervisor-mode.git
+cd dsh-supervisor-mode
+pwd
 ```
 
-在 DSH 里让 `plugin_manager` 安装这个目录（绝对路径）：
+然后在 DSH 会话中发送以下指令，将目录替换为上一步的输出。
 
-```
-plugin_manager(action: install_bundle, target: /绝对路径/dsh-supervisor-mode)
-plugin_manager(action: list_plugins)        # 确认 include:preset-supervisor 为 active
-```
-
-装完 **重启一次 DSH**（或刷新页面），模式选择器里会出现 **「监督模式」**。
-
-### 方式二：GitHub Release（tgz）
-
-```
-plugin_manager(action: install_bundle,
-               target: https://github.com/tsinling0203/dsh-supervisor-mode/releases/download/v1.0.0/dsh-supervisor-mode-1.0.0.tgz)
+```text
+请使用 plugin_manager 安装本地 bundle，目录为 /绝对路径/dsh-supervisor-mode。
+安装后检查 include:supervisor-mode 和 include:preset-supervisor 是否为 active。
 ```
 
-### 方式三：只要 CLI 和技能（不装预设）
+**重启 DSH**，在模式选择器中选择「监督模式」。插件启动时会自动安装 CLI、worker 配置和技能，并启动面板数据服务。
+
+也可从 [Releases](https://github.com/tsinling0203/dsh-supervisor-mode/releases) 选择 `.tgz` 安装包，将其下载链接作为 `plugin_manager` 的安装目标。更多配置见 [安装与排障](docs/INSTALLATION.md)。
+
+<details>
+<summary>仅安装 CLI 与技能</summary>
+
+在源码目录运行以下命令，CLI、worker 配置和技能会安装到 `$DSH_HOME` 下，默认是 `~/.dsh`。
 
 ```bash
-./scripts/install.sh          # 复制 sw 到 ~/.dsh/workers、技能到 ~/.dsh/skills
-./scripts/install.sh --check  # 只体检
+./scripts/install.sh
 ```
 
-装完自检：
+</details>
+
+### 检查环境
+
+以下示例使用 `sw`。若终端找不到命令，可使用默认安装路径 `~/.dsh/workers/sw`，或将 `~/.dsh/workers` 加入 `PATH`。
 
 ```bash
-sw doctor      # dsh / profile / worker patch / 凭据 / registry 规模
-sw models      # 可用引擎与额度
-sw ps          # 现有 worker
+sw doctor
+sw models
 ```
 
-> Host 半（`lib/index.js`）在 DSH 启动时会**自动把 `bin/sw`、`overlays/*.yml`、`skills/supervisor-worker/` 落盘**，
-> 所以走 `plugin_manager` 安装时不需要手动跑脚本。
-
----
+默认执行引擎是 dsh，需要配置 DSH headless profile 与所用模型线路的凭据。`sw doctor` 检查环境，`sw models` 列出模型线路与凭据状态。使用其他引擎时，需要安装对应 CLI 并完成认证。
 
 ## 快速开始
 
-```bash
-# ① 派一个 worker（默认 dsh；改代码→lean 档，要联网→fast 档）
-sw run "把 src/utils/date.ts 的时区处理改成 IANA 时区，跑通 tests，只回复 DONE" \
-       --cwd ~/code/proj --verify "pnpm test -- date" --timeout 1800
+### 在 DSH 会话中使用
 
-# ② 看进度（1 秒一行，不阻塞）
-sw brief w-20261101-120000-wxyz
+切换到「监督模式」，给出项目目录、任务目标和验收命令。例如，针对一个使用 pnpm 的项目，可以发送以下需求。
 
-# ③ 验收（复跑 gate）
-sw verify w-20261101-120000-wxyz
-
-# ④ 没过就续跑（用同一个 worker 会话，不重来）
-sw continue w-20261101-120000-wxyz "scenario 2 还在用本地时区，改成 UTC 后重跑"
+```text
+项目目录为 /绝对路径/项目。
+修复登录测试偶发失败的问题，并说明原因。
+验收命令为 pnpm test -- login。
+完成后给出 job ID、验收结论和修改文件。
 ```
 
-主会话里正确姿势是**把 `sw run` 放进后台任务**（`run_in_background: true`），
-派完立刻回一句「已派 worker w-…，预计 N 分钟」并结束本轮——worker 完成时 DSH 会把它叫醒。
+主会话会通过 DSH 后台任务运行 `sw run`，派发后返回 job ID。你可以继续对话，或打开 Workers 面板查看进度。后台任务结束时，DSH 会通知主会话进行验收和收尾。
 
----
+### 在终端中跑通首个任务
 
-## 五个执行引擎
+下面的例子会创建一个临时目录，让默认 dsh worker 写入文件，再检查文件内容。
 
-| 引擎 | 命令 | 说明 |
+```bash
+sw_demo_dir="$(mktemp -d)"
+sw run "在当前目录创建 hello.txt，内容为 hello，只回复 DONE" \
+  --cwd "$sw_demo_dir" \
+  --verify "grep -qx hello hello.txt" \
+  --expect "hello.txt" \
+  --timeout 200
+```
+
+`sw run` 首行返回 job ID，随后输出执行日志和最终结果。`--verify` 在指定工作目录执行，`--expect` 检查产物是否存在。worker 成功结束且验收通过后，任务状态为 `verified`。
+
+将下列 `JOB_ID` 替换为实际返回值，可以查看进度、读取日志或再次运行验收。
+
+```bash
+sw brief JOB_ID
+sw log JOB_ID -n 20
+sw verify JOB_ID
+```
+
+需要修正结果时，追加具体差异，续跑完成后会再次执行已保存的验收命令。
+
+```bash
+sw continue JOB_ID "hello.txt 的内容应为 hello，请修正后重新验收"
+```
+
+**后台运行方式**。终端中的 `sw run` 会等待任务结束。在 DSH 中，应由 bash 工具以 `run_in_background: true` 启动。需要脱离当前会话运行时可用 `sw dispatch`，并配合后台 `sw wait JOB_ID` 接收完成通知。
+
+## 常用命令
+
+| 操作 | 命令 |
+|---|---|
+| 查看全部任务 | `sw ps` |
+| 查看任务状态与结果路径 | `sw status JOB_ID` |
+| 查看当前进度 | `sw brief JOB_ID` |
+| 复跑验收 | `sw verify JOB_ID` |
+| 追加修正要求 | `sw continue JOB_ID "修正要求"` |
+| 取消任务 | `sw cancel JOB_ID` |
+| 生成并提供 HTML 看板 | `sw dashboard --serve` |
+| 后台生成实施计划 | `sw plan "任务目标" --cwd /项目目录 --bg` |
+| 后台审查任务改动 | `sw review JOB_ID --bg` |
+
+`sw plan` 和 `sw review` 默认使用 Codex，需要相应 CLI 与认证。两者均使用 `--bg` 启动，结果分别写入计划文件和任务目录的 `review.md`，返回值包含文件路径。审查结论使用 `VERDICT: PASS/FAIL`。
+
+全部参数、通知方式和配置项见 [命令参考](docs/COMMANDS.md)。各子命令也可通过 `sw <命令> --help` 查看用法。
+
+## 执行引擎与模型
+
+执行任务默认使用 **dsh**，内置 worker 配置使用 `deepseek-v4.1-flash`，走 opencode-go 线路。自动选档会根据任务选择精简工具集 `worker-lean` 或联网工具集 `worker-fast`，两者都使用 dsh。
+
+| 执行引擎 | 选择方式 | 调用入口 |
 |---|---|---|
-| **dsh**（默认） | `sw run "…"` | **默认模型 `deepseek-v4.1-flash`**（opencode-go 线路）；自动选档：改代码→`worker-lean`（精简工具集），要联网→`worker-fast`。`--model` 可换模型，`--provider qwen\|opencode\|deepseek\|pro` 换线路 |
-| **codex** | `sw run "…" --agent codex` | `gpt-6.1-sol` + effort high，读 `~/.codex/.env` 的代理；判断力最强 |
-| **opencode** | `sw run "…" --agent opencode` | 走 `opencode run --standalone`：**必须用私有 server**，否则工具会执行在后台 server 的目录里（我们踩过）；实测"写一个文件 + 回 DONE"这类小任务约 **6 秒** |
-| **agy** | `sw run "…" --agent agy` | Antigravity CLI：`agy --new-project --print`（同样必须 `--new-project`，否则会写进上一个项目）；`--effort low\|medium\|high\|xhigh\|max`，实测小任务 **14–17 秒** |
-| **claude** | `sw run "…" --agent claude` | `claude -p --output-format stream-json --resume` |
+| DSH | 默认，或 `--agent dsh` | `dsh --profile headless` |
+| Codex | `--agent codex` | `codex exec` |
+| OpenCode | `--agent opencode` | `opencode run --standalone` |
+| Antigravity | `--agent agy` | `agy --new-project`，续跑使用已有会话 |
+| Claude | `--agent claude` | `claude -p` |
 
-**默认永远不会自动升级到 codex/claude/opencode**——只有你显式写 `--agent` / `--provider` 才会用。
-
-规划与审查默认走 codex（只读）：
+`--agent` 选择运行的 CLI。dsh worker 可通过 `--provider` 选择模型线路，通过 `--model` 指定模型。例如，使用 qwen 线路时可以写为以下形式。
 
 ```bash
-sw plan "给 X 设计实施方案" --cwd ~/code/proj --bg     # → plans/<ts>-plan.md
-sw review <job> --bg                                   # → jobs/<job>/review.md（含 VERDICT: PASS/FAIL）
+sw run "任务描述" --cwd /项目目录 --verify "验收命令" \
+  --provider qwen --model deepseek-v4.1-flash
 ```
 
----
+`--provider opencode` 对应 dsh 的 opencode-go 模型线路，`--agent opencode` 对应 OpenCode CLI。可用线路与凭据状态以 `sw models` 输出为准。
 
-## 命令一览
+## 任务记录与后台服务
 
-| 命令 | 作用 |
-|---|---|
-| `sw run "<任务>" --cwd <项目> --verify "<gate>"` | 前台跑 worker（放进 DSH 后台 job：面板可见、完成自动通知） |
-| `sw dispatch "<任务>"` | detached 跑 worker（关掉会话仍继续；需配 `sw wait` 唤醒器） |
-| `sw brief <job>` | 一行进度：状态 / 耗时 / 阶段 / 最近动作 / verify |
-| `sw ps` | 全局一行视图 |
-| `sw verify <job> [--cmd] [--expect]` | 复跑 gate，写 `verdict.json` |
-| `sw continue <job> "<差异>"` | 同 session/thread 续跑 |
-| `sw review <job> --bg` | codex 只读审查 → `VERDICT` |
-| `sw plan "<目标>" --bg` | codex 只读规划 |
-| `sw log <job> -n 30` | worker 事件流 |
-| `sw progress <job>` | 巡检采样（看匀速还是卡住） |
-| `sw dashboard [--serve]` | HTML 看板 |
-| `sw models` | 引擎 / 模型 / 档位 / 凭据状态 |
-| `sw config show\|set\|unset` | 默认引擎、额度、巡检间隔 |
-| `sw patrol start\|status` | 定时对账（reap / stall / 空闲自退） |
-| `sw agent start\|status` | 事件消费者（settle→review→continue） |
-| `sw serve start\|stop` | 面板数据服务（127.0.0.1:8766） |
-| `sw inbox` / `sw notify` | 完工通知（按会话归属） |
+任务记录默认保存在 `~/.dsh/workers/`，可以通过 `SW_HOME` 或 `sw --home <目录>` 指定其他位置。
 
-完整参数见 [docs/COMMANDS.md](docs/COMMANDS.md)。
-
----
-
-## 数据落在哪
-
-```
+```text
 ~/.dsh/workers/
-├── config.json            worker 默认（agent/provider/model/effort/patch）· patrol · pipeline
-├── registry.jsonl         全局事件流：dispatch start settle verify review continue stalled fallback
+├── config.json           执行默认值与自动处理规则
+├── registry.jsonl        任务事件流
 ├── jobs/<job>/
-│   ├── meta.json          状态机（state/outcome/session_id/rounds[]/verdict/review）
-│   ├── task.md            任务书原文        verify.txt  gate
-│   ├── overlay.yml        按 provider 生成的 worker overlay
-│   ├── r1/ r2/ …          events.jsonl · mirror.log · stdout/stderr · result.md
-│   ├── verdict.json       gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
-│   └── review.md          codex 审查结论
-├── notices/<owner>.jsonl  完工/卡住通知（按会话归属）
-├── plans/<ts>-plan.md     规划稿
-└── serve.log / patrol.jsonl / agent.log
+│   ├── meta.json         状态、会话 ID 与执行轮次
+│   ├── task.md           任务书
+│   ├── r1/、r2/…         每轮事件、日志与 result.md
+│   ├── verdict.json      验收命令、退出码、输出与产物检查结果
+│   └── review.md         代码审查结果
+├── notices/              按主会话归属保存的通知
+└── plans/                实施计划
 ```
 
-磁盘上的东西都可以直接看、直接 diff——没有数据库。
+`sw serve` 默认在 `127.0.0.1:8766` 提供面板数据，并保活巡检进程 `sw patrol` 与事件消费者 `sw agent`。巡检负责检查进程和停滞情况，事件消费者按 `pipeline` 配置处理失败续跑与可选审查。自动审查默认关闭。
 
----
-
-## 工作原理
-
-```
-主会话（监督模式）
-   │ sw run + run_in_background
-   ▼
-DSH 后台 job ──spawn──► worker 进程（dsh / codex / opencode / agy / claude）
-   │                        │ 写 events.jsonl / mirror.log / result.md
-   │                        ▼
-   │                    gate 复跑（sw verify）→ verdict.json
-   └── 完成通知 ◄── settle ◄── registry.jsonl ◄── sw agent（事件消费者）
-                                  ├─ gate fail → sw continue 一次
-                                  ├─ codex 额度耗尽 → 换 qwen 额度重派
-                                  └─ 写 notices/<owner>.jsonl
-sw patrol（定时对账）→ 进程死了 reap、10 分钟无事件告警、空闲 1h 自退
-sw serve + Workers 面板 → /overview.json（2 秒刷新）
-```
-
-细节见 [docs/architecture.md](docs/architecture.md)。
-
----
-
-## 兼容性
-
-| 项 | 要求 |
-|---|---|
-| DSH | `>=0.2.1-rc.1 <0.3.0`（desktop / web profile） |
-| Python | `>=3.9`（CLI 是单文件标准库脚本，无第三方依赖） |
-| Node | `>=18`（仅插件本身） |
-| 可选引擎 | `codex` / `opencode` / `agy` / `claude` 命令在 PATH 即可；不用则无需安装 |
-| 平台 | **macOS / Linux 已验证**；Windows 未验证（`sw` 本身跨平台，但 `scripts/install.sh` 是 bash） |
-
----
-
-## 卸载
-
-```
-plugin_manager(action: remove_bundle, target: dsh-supervisor-mode)
-./scripts/uninstall.sh          # 移除 CLI 与技能（保留历史 job，便于回查）
-```
-
----
-
-## 隐私与安全
-
-- **本仓库不含任何凭据**：API key 只在运行时从环境变量或 `~/.dsh/.credentials.yaml` 读取，
-  绝不写入仓库、日志、文档或截图。
-- **文档与截图使用合成数据**：示例 job id 形如 `w-20261101-120000-wxyz`，
-  截图里的 cwd 是 `acme-*`、session 是 `session-demo-*`，不含真实项目名与路径。
-- **运行时数据全部留在本机**：`~/.dsh/workers/`，没有任何上传行为；`sw serve` 只监听 `127.0.0.1`。
-- 发布前自检：
-
-  ```bash
-  ./scripts/check-secrets.sh
-  ```
-
-  它会拦截 `sk-…` / `oc_sk_…` / `sk-sp-…`、家目录绝对路径、真实 session / job id、私钥与 GitHub token。
-
-## 安全说明
-
-- worker 是**真实进程**，会按 `--cwd` 改文件、跑命令；派发前确认任务书里的边界。
-- 默认 `sandbox=workspace-write`（codex 引擎），dsh 引擎沿用 DSH 的权限配置。
-- 所有进程监听 `127.0.0.1`；`sw serve` 只读、CORS 仅本机使用。
-- 建议在专用工作区/分支上跑大改动，用 `git` 兜底回滚。
-
----
-
-## License
-
-MIT · 见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)
-
-## 文档
+## 文档与开发
 
 | 文档 | 中文 | English |
 |---|---|---|
-| 安装与排障 | [INSTALLATION.md](docs/INSTALLATION.md) | [INSTALLATION.en.md](docs/INSTALLATION.en.md) |
-| 命令参考 | [COMMANDS.md](docs/COMMANDS.md) | [COMMANDS.en.md](docs/COMMANDS.en.md) |
-| 架构 | [architecture.md](docs/architecture.md) | [architecture.en.md](docs/architecture.en.md) |
-| FAQ | [FAQ.md](docs/FAQ.md) | [FAQ.en.md](docs/FAQ.en.md) |
+| 安装与排障 | [安装文档](docs/INSTALLATION.md) | [Installation](docs/INSTALLATION.en.md) |
+| 命令与配置 | [命令参考](docs/COMMANDS.md) | [Commands](docs/COMMANDS.en.md) |
+| 组件与数据流 | [架构说明](docs/architecture.md) | [Architecture](docs/architecture.en.md) |
+| 常见问题 | [FAQ](docs/FAQ.md) | [FAQ](docs/FAQ.en.md) |
+
+修改代码前请阅读 [工程约定](AGENTS.md)。本地离线自检可运行 `bash scripts/smoke.sh`，发布记录见 [CHANGELOG](CHANGELOG.md)。卸载步骤见 [安装文档](docs/INSTALLATION.md#4-卸载)。
+
+采用 [MIT License](LICENSE)，第三方说明见 [NOTICE](NOTICE.md)。

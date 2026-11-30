@@ -1,117 +1,181 @@
 # dsh-supervisor-mode
 
-**English** · [中文](README.md) · [Install](docs/INSTALLATION.en.md) · [Commands](docs/COMMANDS.en.md) · [Architecture](docs/architecture.en.md) · [FAQ](docs/FAQ.en.md)
+**Dispatch independent workers from DeepSeek Harness, follow their progress, and verify results with repeatable commands.**
 
-> **You verify. Workers grind.**
-> A supervisor preset for DeepSeek Harness: the main session only talks, dispatches,
-> supervises and verifies — real work runs in **separate worker processes**
-> (dsh headless / codex / opencode / agy / claude).
+[中文](README.md) · [Install](#install) · [Quick start](#quick-start) · [Command reference](docs/COMMANDS.en.md) · [FAQ](docs/FAQ.en.md)
 
-One preset + one CLI + one panel. It turns *"I asked it to do X"* into
-*"dispatched → progress visible → gate evidence → resumed on failure → closed only when it passes."*
+Supervisor mode gives the main session responsibility for understanding requests, dispatching tasks, tracking progress, and checking results. Independent worker processes handle code changes, tests, and other execution work through DSH, Codex, OpenCode, Antigravity, or Claude.
 
-Every worker has its own process, session and working directory. Every job must pass a
-**re-runnable gate** (`verdict.json`); critical changes add a **read-only code review**
-(`VERDICT: PASS/FAIL`). Failure is fixed by resuming the worker's own session/thread — not by
-starting over.
+![Task dashboard showing job states, verification results, execution rounds, and recent logs](docs/shots/workers-dashboard.png)
 
-## What it gives you
+*HTML task dashboard with demo data. Inside DSH, the Workers button in the conversation header opens the task panel.*
 
-| Problem | Answer |
-|---|---|
-| Long tasks blow up the main session's context | Each worker has its own session; the supervisor context stays flat |
-| "It says it's done" without evidence | Every job must pass a **re-runnable gate** → `verdict.json` |
-| Failure means starting over | `sw continue` resumes the worker's own session/thread |
-| Parallel work needs many windows | Dispatch N workers from one session; wall clock ≈ slowest branch |
-| Closing the chat loses everything | `sw run` rides a DSH job; `sw dispatch` keeps running detached |
-| No idea what the worker is doing | `[think]/[tool]/[result]/[say]` mirror log + Workers panel + full session |
+- **Independent execution.** Each worker has its own process and session, works in the directory set by `--cwd`, and saves separate execution logs.
+- **Repeatable verification.** Set an acceptance command with `--verify`. It runs automatically after the worker finishes and writes the result to `verdict.json`.
+- **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
+- **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
 
 ## Install
 
+Requires DSH `>=0.2.1-rc.1 <0.3.0` with a desktop or web profile, Python `>=3.9`, and Node.js `>=18`. The CLI uses the Python standard library. macOS and Linux have been verified. Windows has yet to be verified.
+
+### Install into DSH
+
+Clone the repository and get its absolute path.
+
 ```bash
 git clone https://github.com/tsinling0203/dsh-supervisor-mode.git
+cd dsh-supervisor-mode
+pwd
 ```
 
-Then, inside DSH:
+Send the following request in a DSH conversation, replacing the path with the output above.
 
+```text
+Use plugin_manager to install the local bundle at /absolute/path/dsh-supervisor-mode.
+Then check that include:supervisor-mode and include:preset-supervisor are active.
 ```
-plugin_manager(action: install_bundle, target: /absolute/path/dsh-supervisor-mode)
-plugin_manager(action: list_plugins)     # expect include:preset-supervisor = active
-```
 
-Restart DSH once (or reload the page). The mode picker gains **监督模式 / Supervisor**.
+**Restart DSH** and select **监督模式** in the mode picker. On startup, the plugin installs the CLI, worker configurations, and skill, then starts the panel data service.
 
-CLI + skill only (no preset):
+You can also select a `.tgz` package from [Releases](https://github.com/tsinling0203/dsh-supervisor-mode/releases) and use its download URL as the installation target in `plugin_manager`. See the [installation guide](docs/INSTALLATION.en.md) for further configuration.
+
+<details>
+<summary>Install the CLI and skill only</summary>
+
+Run this command from the source directory to install the CLI, worker configurations, and skill under `$DSH_HOME`, which defaults to `~/.dsh`.
 
 ```bash
 ./scripts/install.sh
-sw doctor
 ```
+
+</details>
+
+### Check the environment
+
+The examples below use `sw`. If your shell cannot find it, use the default installation path `~/.dsh/workers/sw`, or add `~/.dsh/workers` to `PATH`.
+
+```bash
+sw doctor
+sw models
+```
+
+The default execution engine is dsh. Configure the DSH headless profile and credentials for your model provider. `sw doctor` checks the environment, and `sw models` lists providers and credential status. Other engines require their respective CLI and authentication.
 
 ## Quick start
 
+### Use a DSH conversation
+
+Select **监督模式** and provide the project directory, task goal, and acceptance command. For example, for a project that uses pnpm, send this request.
+
+```text
+The project is at /absolute/path/to/project.
+Fix the intermittent login test failure and explain the cause.
+The acceptance command is pnpm test -- login.
+Report the job ID, verification result, and changed files when complete.
+```
+
+The main session runs `sw run` as a DSH background job and reports the job ID. You can continue the conversation or open the Workers panel to follow progress. When the background job finishes, DSH notifies the main session to check the result and report back.
+
+### Run your first task in a terminal
+
+This example creates a temporary directory, asks the default dsh worker to write a file, and checks its contents.
+
 ```bash
-sw run "make src/utils/date.ts use IANA zones, pass tests, reply DONE" \
-       --cwd ~/code/proj --verify "pnpm test -- date" --timeout 1800
-
-sw brief <job>          # one-line progress, non-blocking
-sw verify <job>         # re-run the gate
-sw continue <job> "scenario 2 still uses local time"   # same session, not a restart
+sw_demo_dir="$(mktemp -d)"
+sw run "Create hello.txt in the current directory containing hello. Reply only DONE." \
+  --cwd "$sw_demo_dir" \
+  --verify "grep -qx hello hello.txt" \
+  --expect "hello.txt" \
+  --timeout 200
 ```
 
-In the supervisor session, always launch `sw run` with `run_in_background: true`,
-answer with one line ("dispatched w-…, ~N min"), then end the turn. DSH notifies you
-when the job settles.
+The first line from `sw run` contains the job ID, followed by execution logs and the final result. `--verify` runs in the specified working directory, and `--expect` checks for the output file. The task reaches `verified` when the worker completes successfully and verification passes.
 
-## Engines
+Replace `JOB_ID` below with the returned ID to check progress, read logs, or run verification again.
 
-| Engine | Command | Notes |
+```bash
+sw brief JOB_ID
+sw log JOB_ID -n 20
+sw verify JOB_ID
+```
+
+To correct a result, send a specific follow-up. The saved acceptance command runs again after the next round finishes.
+
+```bash
+sw continue JOB_ID "hello.txt should contain hello. Correct it and run verification again."
+```
+
+**Background execution.** In a terminal, `sw run` waits for the task to finish. Inside DSH, launch it through the bash tool with `run_in_background: true`. To run independently of the current session, use `sw dispatch` and pair it with a background `sw wait JOB_ID` for completion notifications.
+
+## Common commands
+
+| Action | Command |
+|---|---|
+| List all tasks | `sw ps` |
+| Inspect task status and result paths | `sw status JOB_ID` |
+| Check current progress | `sw brief JOB_ID` |
+| Run verification again | `sw verify JOB_ID` |
+| Send corrections | `sw continue JOB_ID "corrections"` |
+| Cancel a task | `sw cancel JOB_ID` |
+| Generate and serve an HTML dashboard | `sw dashboard --serve` |
+| Generate an implementation plan in the background | `sw plan "task goal" --cwd /project/path --bg` |
+| Review task changes in the background | `sw review JOB_ID --bg` |
+
+`sw plan` and `sw review` default to Codex and require its CLI and authentication. Launch both with `--bg`. Results go to a plan file and the task's `review.md`, respectively, with file paths included in the immediate response. Reviews use `VERDICT: PASS/FAIL`.
+
+See the [command reference](docs/COMMANDS.en.md) for all arguments, notifications, and configuration options. Each subcommand also supports `sw <command> --help`.
+
+## Execution engines and models
+
+Tasks use **dsh** by default. The bundled worker configurations use `deepseek-v4.1-flash` through opencode-go. Automatic tier selection chooses `worker-lean` for a reduced tool set or `worker-fast` for web tools. Both use dsh.
+
+| Engine | Selection | CLI entry point |
 |---|---|---|
-| **dsh** (default) | `sw run "…"` | **default model `deepseek-v4.1-flash`** (opencode-go route); auto tier: edits → `worker-lean`, web needs → `worker-fast`. `--model` overrides the model, `--provider qwen\|opencode\|deepseek\|pro` switches route |
-| codex | `sw run "…" --agent codex` | `gpt-6.1-sol` + high effort, honours `~/.codex/.env` proxy |
-| opencode | `sw run "…" --agent opencode` | runs `opencode run --standalone`: it **needs a private server**, otherwise tools execute inside the background server's directory (we hit this); a "write one file + reply DONE" task takes ~**6s** |
-| agy | `sw run "…" --agent agy` | Antigravity CLI: `agy --new-project --print` (also needs `--new-project`, or it writes into the previous project); `--effort low\|medium\|high\|xhigh\|max`; small tasks ~**14–17s** |
-| claude | `sw run "…" --agent claude` | `claude -p --output-format stream-json --resume` |
+| DSH | Default, or `--agent dsh` | `dsh --profile headless` |
+| Codex | `--agent codex` | `codex exec` |
+| OpenCode | `--agent opencode` | `opencode run --standalone` |
+| Antigravity | `--agent agy` | `agy --new-project`, with the existing session used for follow-up |
+| Claude | `--agent claude` | `claude -p` |
 
-Nothing escalates to codex/claude/opencode automatically — only explicit flags do.
-Planning/review default to codex: `sw plan "…" --bg`, `sw review <job> --bg`.
+`--agent` selects the CLI to run. For dsh workers, `--provider` selects the model provider, and `--model` selects a model. For example, to use the qwen provider, run this command with your task and acceptance criteria.
 
-## Data
-
-Everything lives under `~/.dsh/workers/` as plain files: `registry.jsonl`,
-`jobs/<job>/{meta.json,task.md,r*/{events.jsonl,mirror.log,result.md},verdict.json,review.md}`,
-`notices/`, `plans/`. No database.
-
-## Requirements
-
-DSH `>=0.2.1-rc.1 <0.3.0` (desktop or web profile) · Python `>=3.9` · Node `>=18`.
-Optional engines just need `codex` / `opencode` / `agy` / `claude` on `PATH`.
-Platform: **macOS / Linux verified**; Windows untested (`sw` is cross-platform, `scripts/install.sh` is bash).
-
-## Uninstall
-
-```
-plugin_manager(action: remove_bundle, target: dsh-supervisor-mode)
-./scripts/uninstall.sh
+```bash
+sw run "task description" --cwd /project/path --verify "acceptance command" \
+  --provider qwen --model deepseek-v4.1-flash
 ```
 
-## Docs
+`--provider opencode` selects the opencode-go model provider used by dsh. `--agent opencode` selects the OpenCode CLI. Run `sw models` to inspect available providers and credential status.
 
-- [docs/INSTALLATION.en.md](docs/INSTALLATION.en.md) — install paths, verification, troubleshooting
-- [docs/COMMANDS.en.md](docs/COMMANDS.en.md) — every `sw` command
-- [docs/architecture.en.md](docs/architecture.en.md) — components, data flow, self-healing
-- [docs/FAQ.en.md](docs/FAQ.en.md) — common questions and pitfalls
+## Task records and background services
 
-## Privacy
+Task records default to `~/.dsh/workers/`. Override this location with `SW_HOME` or `sw --home <directory>`.
 
-- **No credentials in this repository.** API keys are read at runtime from environment
-  variables or `~/.dsh/.credentials.yaml`; they never reach the repo, logs, docs or screenshots.
-- **Docs and screenshots use synthetic data**: example ids look like `w-20261101-120000-wxyz`,
-  cwds are `acme-*`, sessions are `session-demo-*`.
-- **Runtime data stays local** under `~/.dsh/workers/`; `sw serve` binds `127.0.0.1` only.
-- Run `./scripts/check-secrets.sh` before publishing — it blocks `sk-…`, absolute home paths,
-  real session/job ids, private keys and GitHub tokens.
+```text
+~/.dsh/workers/
+├── config.json           Execution defaults and automatic processing rules
+├── registry.jsonl        Task event stream
+├── jobs/<job>/
+│   ├── meta.json         Status, session ID, and execution rounds
+│   ├── task.md           Task instructions
+│   ├── r1/, r2/…         Per-round events, logs, and result.md
+│   ├── verdict.json      Command, exit code, output, and artifact checks
+│   └── review.md         Code review result
+├── notices/              Notifications grouped by owning session
+└── plans/                Implementation plans
+```
 
-## License
+`sw serve` provides panel data at `127.0.0.1:8766` by default and keeps `sw patrol` and `sw agent` running. Patrol checks processes and stalled tasks. The event consumer handles retries and optional reviews according to the `pipeline` configuration. Automatic review is disabled by default.
 
-MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+## Documentation and development
+
+| Guide | 中文 | English |
+|---|---|---|
+| Installation and troubleshooting | [安装文档](docs/INSTALLATION.md) | [Installation](docs/INSTALLATION.en.md) |
+| Commands and configuration | [命令参考](docs/COMMANDS.md) | [Commands](docs/COMMANDS.en.md) |
+| Components and data flow | [架构说明](docs/architecture.md) | [Architecture](docs/architecture.en.md) |
+| Common questions | [FAQ](docs/FAQ.md) | [FAQ](docs/FAQ.en.md) |
+
+Read the [contributor instructions](AGENTS.md) before changing code. Run `bash scripts/smoke.sh` for local offline checks. See [CHANGELOG](CHANGELOG.md) for release history and the [installation guide](docs/INSTALLATION.en.md#4-uninstall) for removal steps.
+
+Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE.md) for third-party notices.
