@@ -2,35 +2,21 @@
 
 **中文** · [English](architecture.en.md)
 
-最后更新：2026-11-19 · 由 `sw` CLI + 两个 Cordis bundle 组成
+最后更新：2026-11-30 · 由 `sw` CLI + 两个 Cordis bundle 组成
 
 ## 1. 全景
 
 ![架构图](shots/architecture.svg)
 
-```mermaid
-flowchart TD
-  UI["DSH Web UI<br/>会话 · 模式选择器「监督模式」 · Workers 面板"]
-  S["主会话 = Supervisor<br/>对话 / 派发 / 监督 / 验收"]
-  V["sw serve :8766<br/>/overview.json · /dashboard.html<br/>保活 patrol/agent"]
-  C["sw CLI (bin/sw)<br/>run · dispatch · verify · continue<br/>review · plan · brief · ps · models"]
-  W["Worker 进程<br/>dsh headless / codex / opencode / agy / claude"]
-  A["sw agent 事件消费者<br/>settle→review→continue<br/>额度耗尽→换 qwen"]
-  P["sw patrol 定时对账<br/>reap / stall 告警 / 空闲自退"]
-  R[("~/.dsh/workers<br/>registry.jsonl · jobs/&lt;job&gt;/<br/>verdict.json · review.md · notices/")]
+### 反馈回路
 
-  UI -->|"bash(run_in_background)"| S
-  UI -.->|"GET /overview.json"| V
-  S -->|"sw run / verify / continue"| C
-  V -.->|"读 registry"| C
-  C -->|"spawn"| W
-  C -->|"事件"| A
-  C -->|"定时 120s"| P
-  W -->|"写 events / mirror / result"| R
-  A --> R
-  P --> R
-  R -.->|"settle → 唤醒主会话"| S
-```
+- 事件反馈沿 worker → sw 执行器 → registry → `sw agent` 流动，完成与审查结果写入通知。由 DSH 后台 job 托管的 `sw run` 完成后，DSH 会通知主会话。
+- 错误反馈包括执行失败、超时、gate 失败与可选审查 FAIL。`sw agent` 按 pipeline 配置和轮次上限调用 `sw continue`，将修正要求送回 worker，执行后再次验收。
+- 定时查看由 `sw patrol` 默认每 120 秒检查任务进度、事件更新时间与进程是否存活。进程退出时 reap，停滞时写告警，结果返回任务记录与通知文件。
+- 主会话通过 `sw inbox` 读取通知，使用 `sw brief` / `sw status` 查看当前状态。detached 任务配合后台 `sw wait` 等待终态，由该 DSH 后台 job 发出完成通知。
+- 面板通过 `sw serve` 读取记录，展开时每 2 秒刷新，收起时每 5 秒刷新。面板请求还会触发 `patrol` / `agent` 保活。
+
+事件反馈与错误处置由同一个 `sw agent` 进程处理。自动审查默认关闭，停滞自动续跑默认关闭，具体处理受 `pipeline` 配置约束。
 
 ### 一次任务的路径
 
@@ -45,7 +31,7 @@ sequenceDiagram
   U->>S: 需求
   S->>S: 判断要不要派（≤3 次工具调用、≤2 分钟 → 自己做）
   S->>C: sw run "任务书" --cwd R --verify "pytest -q"（后台 job）
-  C->>W: spawn（自动选档：lean / fast / codex）
+  C->>W: spawn（dsh 自动选档：lean / fast）
   S-->>U: 「已派 w-…，预计 N 分钟」并结束本轮
   W-->>C: events.jsonl / mirror.log（[think]/[tool]/[result]/[say]）
   W->>C: settled + result.md
@@ -54,7 +40,7 @@ sequenceDiagram
   alt verdict = fail
     C->>W: sw continue（同一 session/thread）→ 回到 gate
   else pass
-    C-->>S: settle 事件 → 唤醒
+    C-->>S: DSH 后台 job 完成通知
     S->>U: job / outcome / verdict / 产物路径
   end
 ```

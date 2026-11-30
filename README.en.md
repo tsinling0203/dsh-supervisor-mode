@@ -19,7 +19,13 @@ Supervisor mode gives the main session responsibility for understanding requests
 
 ![Supervisor architecture showing the main session, sw CLI, workers, event consumer, patrol, and task records](docs/shots/architecture.svg)
 
-The main session dispatches independent workers through `sw` and reruns verification after execution. Task state, logs, and verification results are saved as local files, while `sw serve` provides data to the Workers panel. The event consumer handles retries and optional reviews according to configuration, and patrol checks process status and stalled tasks.
+The main session dispatches workers through `sw`. Workers return events, results, and errors to the executor, which saves task state and verification evidence locally. Feedback returns to the control flow through these paths.
+
+- **Events.** DSH notifies the main session when a background `sw run` finishes. `sw agent` consumes new task events and handles optional reviews and notifications according to configuration.
+- **Errors.** Execution failures, timeouts, and failed verification enter the error handling in `sw agent`. Configured retries call `sw continue` within the round limit, closing the correction and verification loop.
+- **Periodic checks.** By default, `sw patrol` checks progress and processes every 120 seconds. It writes stall alerts and process exit results back to task records and notices, which the main session reads through `sw inbox`. The Workers panel periodically refreshes status through `sw serve`.
+
+Detached tasks use a background `sw wait` to wait for a terminal state, after which the DSH background job notifies the main session.
 
 See the [architecture guide](docs/architecture.en.md) for component responsibilities and the complete data flow.
 

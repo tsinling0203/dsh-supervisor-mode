@@ -8,29 +8,15 @@
 
 <img src="shots/architecture.svg" alt="Architecture" width="100%">
 
-```mermaid
-flowchart TD
-  UI["DSH Web UI<br/>sessions · mode picker · Workers panel"]
-  S["Main session = Supervisor<br/>talk / dispatch / supervise / verify"]
-  V["sw serve :8766<br/>/overview.json · /dashboard.html<br/>keeps patrol/agent alive"]
-  C["sw CLI (bin/sw)<br/>run · dispatch · verify · continue<br/>review · plan · brief · ps · models"]
-  W["Worker process<br/>dsh headless / codex / opencode / agy / claude"]
-  A["sw agent (event consumer)<br/>settle→review→continue<br/>quota→qwen fallback"]
-  P["sw patrol (reconciliation)<br/>reap / stall alerts / idle exit"]
-  R[("~/.dsh/workers<br/>registry.jsonl · jobs/&lt;job&gt;/<br/>verdict.json · review.md · notices/")]
+### Feedback loops
 
-  UI -->|"bash(run_in_background)"| S
-  UI -.->|"GET /overview.json"| V
-  S -->|"sw run / verify / continue"| C
-  V -.->|"reads registry"| C
-  C -->|"spawn"| W
-  C -->|"events"| A
-  C -->|"every 120s"| P
-  W -->|"events / mirror / result"| R
-  A --> R
-  P --> R
-  R -.->|"settle → wake the supervisor"| S
-```
+- Events flow from worker → sw executor → registry → `sw agent`. Completion and review results are saved as notices. DSH notifies the main session when a background job running `sw run` finishes.
+- Error feedback includes execution failures, timeouts, failed gates, and optional review failures. `sw agent` calls `sw continue` according to pipeline rules and round limits, sending corrections back to the worker for another execution and verification round.
+- Periodic checks run through `sw patrol`, every 120 seconds by default. Patrol checks progress, event age, and process liveness, reaps exited processes, and writes stall alerts back to task records and notices.
+- The main session reads notices through `sw inbox` and checks status with `sw brief` / `sw status`. Detached tasks use a background `sw wait` to wait for a terminal state, with completion reported by that DSH background job.
+- The panel reads records through `sw serve`, refreshing every 2 seconds when open and every 5 seconds when closed. Panel requests also trigger keepalive for `patrol` and `agent`.
+
+Event consumption and error handling run in the same `sw agent` process. Automatic reviews and automatic retries for stalled tasks are disabled by default. Processing follows the `pipeline` configuration.
 
 ### Path of one task
 
@@ -45,7 +31,7 @@ sequenceDiagram
   U->>S: request
   S->>S: decide whether to dispatch (≤3 tool calls, ≤2 min → do it yourself)
   S->>C: sw run "task" --cwd R --verify "pytest -q" (background job)
-  C->>W: spawn (auto tier: lean / fast / codex)
+  C->>W: spawn (dsh auto tier: lean / fast)
   S-->>U: "dispatched w-…, ~N min" and end the turn
   W-->>C: events.jsonl / mirror.log
   W->>C: settled + result.md
@@ -54,7 +40,7 @@ sequenceDiagram
   alt fail
     C->>W: sw continue (same session/thread) → back to gate
   else pass
-    C-->>S: settle event → wake
+    C-->>S: DSH background job completion notification
     S->>U: job / outcome / verdict / artifact paths
   end
 ```
