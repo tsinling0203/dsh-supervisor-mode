@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7 — 2026-11-30
+
+- README（中/英）新增「与同类项目的区别」：对比 awesome-dsh-plugin 里最接近的 6 个项目，
+  说明本项目是"独立进程 + 可复跑 gate"，而多数同类是"同进程 subagent 换角色"
+
 ## 1.0.6 — 2026-11-30
 
 - 修复 CI：`scripts/smoke.sh` 在无 DSH / 无凭据 / 无 node 的环境里也能通过

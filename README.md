@@ -142,6 +142,23 @@ sw continue JOB_ID "hello.txt 的内容应为 hello，请修正后重新验收"
 
 全部参数、通知方式和配置项见 [命令参考](docs/COMMANDS.md)。各子命令也可通过 `sw <命令> --help` 查看用法。
 
+## 与同类项目的区别
+
+awesome-dsh-plugin 里已有不少"派活 / 验收"方向的插件，最接近的几个：
+
+| 项目 | 它做什么 | 与本项目的差别 |
+|---|---|---|
+| [dsh-dev-plan-presets](https://github.com/hongcha-dsh/dsh-dev-plan-presets) | 昂贵主模型只规划/派工/复核，`develop` 子代理施工 | 子代理在**同一进程**；没有独立 cwd、gate 证据文件与续跑 |
+| [dsh-outsourcing-expert](https://github.com/Funny1Potato/dsh-outsourcing-expert) | 硬拦截"领导干活"的工具调用，强制外包给 subagent | 同上；不产出验收证据，也没有失败续跑 |
+| [dsh-ATN](https://github.com/ff66ccff/dsh-ATN) | 多智能体拓扑 + 数据边界治理 | 团队协作 / 治理视角，不是"单 worker 生命周期" |
+| [dsh-artel](https://github.com/ksolodev/dsh-artel) | 隔离副本里跑 agent，逐行审 diff 后手动 apply | 偏人工 review 界面；没有自动 gate 与巡检 |
+| [dsh-alpha](https://github.com/songofhawk/dsh-alpha) | 跨机器、跨 runtime 的派发控制面 | 跨设备编排，不是本地进程隔离 |
+| [dsh-remote-agent](https://github.com/zbzbhs/dsh-remote-agent) | 把另一台电脑变成远程 agent worker | 远程优先；本项目是本地独立进程 + 同机 gate |
+
+> 一句话：**别人做的是"在同一进程里换角色"，本项目做的是"把活派到另一个进程，再用可复跑的 gate 验收它"。**
+
+具体差异：独立 OS 进程（可 kill、可并行、有自己的会话与 cwd）· `verdict.json` 证据 · codex 只读 review 作为第二道门 · 失败用同一 session/thread 续跑 · 事件消费者 + patrol 对账 · Workers 面板 · 多引擎与额度切换 · CLI 可在 headless / 手机 / CI 里用。
+
 ## 执行引擎与模型
 
 执行任务默认使用 **dsh**，内置 worker 配置使用 `deepseek-v4.1-flash`，走 opencode-go 线路。自动选档会根据任务选择精简工具集 `worker-lean` 或联网工具集 `worker-fast`，两者都使用 dsh。

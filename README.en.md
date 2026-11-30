@@ -142,6 +142,23 @@ sw continue JOB_ID "hello.txt should contain hello. Correct it and run verificat
 
 See the [command reference](docs/COMMANDS.en.md) for all arguments, notifications, and configuration options. Each subcommand also supports `sw <command> --help`.
 
+## How it differs
+
+The awesome-dsh-plugin list already has several dispatch/acceptance plugins. The closest:
+
+| Project | What it does | Difference here |
+|---|---|---|
+| [dsh-dev-plan-presets](https://github.com/hongcha-dsh/dsh-dev-plan-presets) | the expensive main model only plans, dispatches and reviews; a `develop` subagent builds | the subagent runs **in the same process**; no isolated cwd, no gate artifact, no resume |
+| [dsh-outsourcing-expert](https://github.com/Funny1Potato/dsh-outsourcing-expert) | hard-denies the leader's work tools, forcing delegation to a subagent | same, and no acceptance evidence or failure resume |
+| [dsh-ATN](https://github.com/ff66ccff/dsh-ATN) | multi-agent topology + data-boundary governance | team/governance view, not a single worker lifecycle |
+| [dsh-artel](https://github.com/ksolodev/dsh-artel) | runs an agent in an isolated copy, line-by-line diff review, manual apply | review UI first; no automatic gate or patrol |
+| [dsh-alpha](https://github.com/songofhawk/dsh-alpha) | dispatch control plane across machines and runtimes | cross-device orchestration, not local process isolation |
+| [dsh-remote-agent](https://github.com/zbzbhs/dsh-remote-agent) | turns another computer into a remote agent worker | remote-first; this project is local processes + local gate |
+
+> In one line: **others change the role inside one process; this project moves the work into another process and gates it with a re-runnable command.**
+
+Concretely: a separate OS process (killable, parallel, own session and cwd) · `verdict.json` evidence · a read-only codex review as a second gate · resume on failure via the same session/thread · an event consumer plus patrol reconciliation · a Workers panel · multiple engines and quota routes · a CLI that works headless, on a phone, or in CI.
+
 ## Execution engines and models
 
 Tasks use **dsh** by default. The bundled worker configurations use `deepseek-v4.1-flash` through opencode-go. Automatic tier selection chooses `worker-lean` for a reduced tool set or `worker-fast` for web tools. Both use dsh.
