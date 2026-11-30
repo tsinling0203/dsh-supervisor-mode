@@ -15,6 +15,14 @@
 - **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
 - **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
 
+## 架构
+
+![监督模式架构，展示主会话、sw CLI、worker、事件消费者、巡检与任务记录之间的关系](docs/shots/architecture.svg)
+
+主会话通过 `sw` 派发独立 worker，并在执行结束后复跑验收。任务状态、日志与验收结果写入本地文件，`sw serve` 为 Workers 面板提供数据。事件消费者按配置处理失败续跑与可选审查，巡检进程负责检查进程状态和停滞情况。
+
+组件职责和完整数据流见 [架构说明](docs/architecture.md)。
+
 ## 安装
 
 需要 DSH `>=0.2.1-rc.1 <0.3.0`（desktop / web profile）、Python `>=3.9` 和 Node.js `>=18`。CLI 使用 Python 标准库。macOS / Linux 已验证，Windows 尚未验证。

@@ -15,6 +15,14 @@ Supervisor mode gives the main session responsibility for understanding requests
 - **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
 - **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
 
+## Architecture
+
+![Supervisor architecture showing the main session, sw CLI, workers, event consumer, patrol, and task records](docs/shots/architecture.svg)
+
+The main session dispatches independent workers through `sw` and reruns verification after execution. Task state, logs, and verification results are saved as local files, while `sw serve` provides data to the Workers panel. The event consumer handles retries and optional reviews according to configuration, and patrol checks process status and stalled tasks.
+
+See the [architecture guide](docs/architecture.en.md) for component responsibilities and the complete data flow.
+
 ## Install
 
 Requires DSH `>=0.2.1-rc.1 <0.3.0` with a desktop or web profile, Python `>=3.9`, and Node.js `>=18`. The CLI uses the Python standard library. macOS and Linux have been verified. Windows has yet to be verified.
