@@ -12,8 +12,12 @@ bad() { printf '  FAIL  %s\n' "$*"; fail=1; }
 echo "== 语法 =="
 python3 -c "import ast;ast.parse(open('bin/sw').read())" && ok "bin/sw parses" || bad "bin/sw parses"
 /usr/bin/python3 bin/sw --help >/dev/null 2>&1 && ok "runs on /usr/bin/python3 (3.9)" || bad "python 3.9 run"
-node --check lib/index.js && ok "lib/index.js" || bad "lib/index.js"
-node -e "new Function(require('fs').readFileSync('client.js','utf8'))" && ok "client.js" || bad "client.js"
+if command -v node >/dev/null 2>&1; then
+  node --check lib/index.js && ok "lib/index.js" || bad "lib/index.js"
+  node -e "new Function(require('fs').readFileSync('client.js','utf8'))" && ok "client.js" || bad "client.js"
+else
+  echo "  skip  node 不在 PATH（跳过 JS 语法检查）"
+fi
 python3 -c "
 import json
 for f in ('package.json','locale/zh-CN.json','locale/en-US.json'):
@@ -34,7 +38,9 @@ PY
 
 echo "== CLI 基本行为 =="
 export SW_HOME="$TMP/workers"
-./bin/sw doctor >/dev/null 2>&1 && ok "doctor" || bad "doctor"
+# CI 里没有 DSH、没有凭据，doctor 会返回 1；只要命令本身能跑就算通过
+./bin/sw doctor >/dev/null 2>&1; rc=$?
+[[ $rc -le 1 ]] && ok "doctor runs (exit $rc)" || bad "doctor (exit $rc)"
 ./bin/sw models | grep -q "agy" && ok "models 含 agy" || bad "models 含 agy"
 ./bin/sw config set patrol.interval 90 >/dev/null && \
   ./bin/sw config show | grep -q '"interval": 90' && ok "config set/show" || bad "config set/show"

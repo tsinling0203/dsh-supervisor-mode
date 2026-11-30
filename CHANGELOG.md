@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6 — 2026-11-30
+
+- 修复 CI：`scripts/smoke.sh` 在无 DSH / 无凭据 / 无 node 的环境里也能通过
+  （doctor 允许 exit 1，node 缺失时跳过 JS 检查）——此前导致 v1.0.5 的 release workflow 中断
+
 ## 1.0.5 — 2026-11-30
 
 - `sw review` / `sw plan` 的 `--agent` 补上 `agy`；架构图与所有文档的引擎列表同步 agy
