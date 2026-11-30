@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1110" viewBox="0 0 1280 1110" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1260" viewBox="0 0 1280 1260" role="img" aria-labelledby="title desc">
 <title id="title">监督模式架构与反馈回路</title>
-<desc id="desc">主会话通过 sw CLI 派发 worker。worker 将事件、结果与错误返回 CLI，DSH 后台任务完成通知主会话。事件消费、错误处置、定时巡检读取任务记录，产生通知，错误处置按配置通过 CLI 续跑。主会话读取通知并决定下一步。面板定时读取状态。</desc>
+<desc id="desc">用户向主会话提供需求、项目目录和验收条件，主会话向用户返回进度、验收结论与产物。主会话通过 sw CLI 派发 worker。worker 将事件、结果与错误返回 CLI，DSH 后台任务完成通知主会话。事件消费、错误处置、定时巡检读取任务记录，产生通知，错误处置按配置通过 CLI 续跑。主会话读取通知并决定下一步。面板定时读取状态。</desc>
 <defs>
 <marker id="control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#3465b4"/></marker>
 <marker id="event" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#237b68"/></marker>
@@ -12,10 +12,10 @@
 text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;fill:#22334a}
 .title{font-size:26px;font-weight:700}.heading{font-size:19px;font-weight:650}.body{font-size:15px}.small{font-size:13px;fill:#5c6d82}.label{font-size:13px;font-weight:600;paint-order:stroke;stroke:#fff;stroke-width:7px;stroke-linejoin:round}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 </style>
-<rect width="1280" height="1110" fill="#fff"/>
+<rect width="1280" height="1260" fill="#fff"/>
 
 <text x="64" y="45" class="title">dsh-supervisor-mode</text>
-<text x="64" y="75" class="body">任务派发、执行反馈与定时巡检形成闭环</text>
+<text x="64" y="75" class="body">用户输入、任务派发、执行反馈与验收汇报形成闭环</text>
 <line x1="720" y1="70" x2="742" y2="70" stroke="#3465b4" stroke-width="2"/>
 <text x="750" y="75" class="small">派发与控制</text>
 <line x1="865" y1="70" x2="887" y2="70" stroke="#237b68" stroke-width="2"/>
@@ -24,6 +24,17 @@ text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 <text x="1040" y="75" class="small">错误与续跑</text>
 <line x1="1150" y1="70" x2="1172" y2="70" stroke="#7661a5" stroke-width="2"/>
 <text x="1180" y="75" class="small">定时检查</text>
+<g id="user-interaction">
+<rect x="64" y="120" width="320" height="84" rx="12" fill="#edf7ff" stroke="#9ab3da" stroke-width="1.5"/>
+<text x="88" y="151" class="heading">用户输入 · DSH 对话</text>
+<text x="88" y="181" class="body">需求 · 项目目录 · 验收条件</text>
+<path d="M160 204 V280" fill="none" stroke="#3465b4" stroke-width="2" marker-end="url(#control)"/>
+<text x="148" y="247" class="label" style="fill:#3465b4" text-anchor="end">提交需求</text>
+<path d="M288 280 V204" fill="none" stroke="#237b68" stroke-width="2" marker-end="url(#event)"/>
+<text x="300" y="236" class="label" style="fill:#237b68">返回进度、验收结论</text>
+<text x="300" y="258" class="label" style="fill:#237b68">与产物路径</text>
+</g>
+<g id="execution-and-feedback" transform="translate(0 150)">
 <path d="M384 166 H480" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
 <path d="M800 166 H896" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
 <path d="M896 232 H800" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
@@ -98,4 +109,5 @@ text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 <text x="88" y="1033" class="body">读取本地任务记录；Workers 面板展开时每 2 秒刷新、收起时每 5 秒刷新；面板请求同时触发守护进程保活</text>
 <text x="1268" y="735" class="small" text-anchor="middle" transform="rotate(-90 1268 735)">读取任务记录 → 更新面板</text>
 <text x="64" y="1090" class="small">事件与错误处置同属 sw agent；主会话读取通知；后台 sw run 完成时由 DSH job 通知主会话。</text>
+</g>
 </svg>

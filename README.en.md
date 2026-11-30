@@ -8,9 +8,9 @@ Supervisor mode gives the main session responsibility for understanding requests
 
 ## Architecture
 
-![Supervisor architecture showing the main session, sw CLI, workers, event consumer, patrol, and task records](docs/shots/architecture.png)
+![Supervisor architecture showing user input, the main session, workers, feedback loops, and result reporting](docs/shots/architecture.png)
 
-The main session dispatches workers through `sw`. Workers return events, results, and errors to the executor, which saves task state and verification evidence locally. Feedback returns to the control flow through these paths.
+The user provides the goal, project directory, and acceptance criteria to the main session, which reports progress, verification results, and artifact paths. The main session dispatches workers through `sw`. Workers return events, results, and errors to the executor, which saves task state and verification evidence locally. Feedback returns to the control flow through these paths.
 
 - **Events.** DSH notifies the main session when a background `sw run` finishes. `sw agent` consumes new task events and handles optional reviews and notifications according to configuration.
 - **Errors.** Execution failures, timeouts, and failed verification enter the error handling in `sw agent`. Configured retries call `sw continue` within the round limit, closing the correction and verification loop.
