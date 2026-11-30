@@ -2,22 +2,13 @@
 
 **Dispatch independent workers from DeepSeek Harness, follow their progress, and verify results with repeatable commands.**
 
-[中文](README.md) · [Install](#install) · [Quick start](#quick-start) · [Command reference](docs/COMMANDS.en.md) · [FAQ](docs/FAQ.en.md)
+[中文](README.md) · [Architecture](#architecture) · [Install](#install) · [Quick start](#quick-start) · [Command reference](docs/COMMANDS.en.md) · [FAQ](docs/FAQ.en.md)
 
 Supervisor mode gives the main session responsibility for understanding requests, dispatching tasks, tracking progress, and checking results. Independent worker processes handle code changes, tests, and other execution work through DSH, Codex, OpenCode, Antigravity, or Claude.
 
-![Task dashboard showing job states, verification results, execution rounds, and recent logs](docs/shots/workers-dashboard.png)
-
-*HTML task dashboard with demo data. Inside DSH, the Workers button in the conversation header opens the task panel.*
-
-- **Independent execution.** Each worker has its own process and session, works in the directory set by `--cwd`, and saves separate execution logs.
-- **Repeatable verification.** Set an acceptance command with `--verify`. It runs automatically after the worker finishes and writes the result to `verdict.json`.
-- **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
-- **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
-
 ## Architecture
 
-![Supervisor architecture showing the main session, sw CLI, workers, event consumer, patrol, and task records](docs/shots/architecture.svg)
+![Supervisor architecture showing the main session, sw CLI, workers, event consumer, patrol, and task records](docs/shots/architecture.png)
 
 The main session dispatches workers through `sw`. Workers return events, results, and errors to the executor, which saves task state and verification evidence locally. Feedback returns to the control flow through these paths.
 
@@ -28,6 +19,17 @@ The main session dispatches workers through `sw`. Workers return events, results
 Detached tasks use a background `sw wait` to wait for a terminal state, after which the DSH background job notifies the main session.
 
 See the [architecture guide](docs/architecture.en.md) for component responsibilities and the complete data flow.
+
+## Workers panel
+
+![Task dashboard showing job states, verification results, execution rounds, and recent logs](docs/shots/workers-dashboard.png)
+
+*HTML task dashboard with demo data. Inside DSH, the Workers button in the conversation header opens the task panel.*
+
+- **Independent execution.** Each worker has its own process and session, works in the directory set by `--cwd`, and saves separate execution logs.
+- **Repeatable verification.** Set an acceptance command with `--verify`. It runs automatically after the worker finishes and writes the result to `verdict.json`.
+- **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
+- **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
 
 ## Install
 

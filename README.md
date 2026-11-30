@@ -2,22 +2,13 @@
 
 **在 DeepSeek Harness 中派发独立 worker，跟踪执行过程，用可复跑的命令验收结果。**
 
-[English](README.en.md) · [安装](#安装) · [快速开始](#快速开始) · [命令参考](docs/COMMANDS.md) · [常见问题](docs/FAQ.md)
+[English](README.en.md) · [架构图](#架构) · [安装](#安装) · [快速开始](#快速开始) · [命令参考](docs/COMMANDS.md) · [常见问题](docs/FAQ.md)
 
 监督模式让主会话负责理解需求、派发任务、监督进度和验收。代码修改、测试和其他执行工作交给独立进程中的 worker，可使用 DSH、Codex、OpenCode、Antigravity 或 Claude。
 
-![任务看板，展示任务状态、验收结果、执行轮次和最近日志](docs/shots/workers-dashboard.png)
-
-*HTML 任务看板，使用演示数据。DSH 内也可通过对话标题栏的 Workers 按钮查看任务面板。*
-
-- **独立执行**。每个 worker 有独立进程与会话，按 `--cwd` 在指定目录工作，执行日志单独保存。
-- **可复跑验收**。通过 `--verify` 指定验收命令，worker 结束后自动执行，结果写入 `verdict.json`。
-- **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
-- **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
-
 ## 架构
 
-![监督模式架构，展示主会话、sw CLI、worker、事件消费者、巡检与任务记录之间的关系](docs/shots/architecture.svg)
+![监督模式架构，展示主会话、sw CLI、worker、事件消费者、巡检与任务记录之间的关系](docs/shots/architecture.png)
 
 主会话通过 `sw` 派发 worker，worker 将事件、结果与错误返回执行器，状态和验收证据写入本地任务记录。反馈通过以下路径回到控制流程。
 
@@ -28,6 +19,17 @@
 脱离会话运行的任务配合后台 `sw wait` 等待终态，完成后由 DSH 后台 job 通知主会话。
 
 组件职责和完整数据流见 [架构说明](docs/architecture.md)。
+
+## Workers 面板
+
+![任务看板，展示任务状态、验收结果、执行轮次和最近日志](docs/shots/workers-dashboard.png)
+
+*HTML 任务看板，使用演示数据。DSH 内也可通过对话标题栏的 Workers 按钮查看任务面板。*
+
+- **独立执行**。每个 worker 有独立进程与会话，按 `--cwd` 在指定目录工作，执行日志单独保存。
+- **可复跑验收**。通过 `--verify` 指定验收命令，worker 结束后自动执行，结果写入 `verdict.json`。
+- **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
+- **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
 
 ## 安装
 
