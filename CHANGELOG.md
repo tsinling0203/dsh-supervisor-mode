@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.5 — 2026-11-30
+
+- `sw review` / `sw plan` 的 `--agent` 补上 `agy`；架构图与所有文档的引擎列表同步 agy
+- 新增 `scripts/smoke.sh`：不依赖 LLM 的自检（语法 / Python 3.9 / 选档逻辑 / config / dashboard / 敏感信息），CI 里跑
+- README 与安装文档补平台声明：macOS / Linux 已验证，Windows 未验证
+
 ## 1.0.4 — 2026-11-30
 
 - 新增 **agy（Antigravity CLI）** 引擎：`sw run --agent agy`，事件流解析（init/step_update/result）、会话续跑、

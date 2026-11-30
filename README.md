@@ -3,7 +3,7 @@
 > **你验收，它执行。**
 > 给 DeepSeek Harness 加一个「只派活、不亲自干活」的主会话模式：
 > 主会话负责**对话、派发、监督、验收**，真正的执行交给独立进程里的 worker
-> （dsh headless / codex / opencode / claude）。
+> （dsh headless / codex / opencode / agy / claude）。
 
 **中文** · [English](README.en.md) · [安装](docs/INSTALLATION.md) · [命令](docs/COMMANDS.md) · [架构](docs/architecture.md) · [FAQ](docs/FAQ.md)
 
@@ -12,7 +12,7 @@
 ```mermaid
 flowchart LR
   U([用户]) -->|需求| S["主会话 Supervisor<br/>派发 · 监督 · 验收"]
-  S -->|"sw run（后台 job）"| W["Worker 进程<br/>dsh / codex / opencode / claude"]
+  S -->|"sw run（后台 job）"| W["Worker 进程<br/>dsh / codex / opencode / agy / claude"]
   W -->|"events / mirror / result"| R[("~/.dsh/workers<br/>证据落盘")]
   R -->|"settle"| S
   S -->|"sw verify（复跑 gate）"| G{"gate 通过?"}
@@ -192,7 +192,7 @@ sw review <job> --bg                                   # → jobs/<job>/review.m
 主会话（监督模式）
    │ sw run + run_in_background
    ▼
-DSH 后台 job ──spawn──► worker 进程（dsh / codex / opencode / claude）
+DSH 后台 job ──spawn──► worker 进程（dsh / codex / opencode / agy / claude）
    │                        │ 写 events.jsonl / mirror.log / result.md
    │                        ▼
    │                    gate 复跑（sw verify）→ verdict.json
@@ -215,7 +215,8 @@ sw serve + Workers 面板 → /overview.json（2 秒刷新）
 | DSH | `>=0.2.1-rc.1 <0.3.0`（desktop / web profile） |
 | Python | `>=3.9`（CLI 是单文件标准库脚本，无第三方依赖） |
 | Node | `>=18`（仅插件本身） |
-| 可选引擎 | `codex` / `opencode` / `claude` 命令在 PATH 即可；不用则无需安装 |
+| 可选引擎 | `codex` / `opencode` / `agy` / `claude` 命令在 PATH 即可；不用则无需安装 |
+| 平台 | **macOS / Linux 已验证**；Windows 未验证（`sw` 本身跨平台，但 `scripts/install.sh` 是 bash） |
 
 ---
 

@@ -28,6 +28,8 @@ jobs:
           ast.parse(src)
           print("bin/sw parses OK")
           PY
+      - name: Smoke (offline, no LLM)
+        run: bash scripts/smoke.sh
       - name: Pack tarball
         run: npm pack --ignore-scripts
       - name: Create release

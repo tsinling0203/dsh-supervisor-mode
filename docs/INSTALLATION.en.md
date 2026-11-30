@@ -9,7 +9,8 @@
 | DeepSeek Harness | `>=0.2.1-rc.1 <0.3.0`, desktop or web profile | DSH opens |
 | Python | `>=3.9` (CLI is stdlib-only) | `python3 -V` |
 | Node (plugin only) | `>=18` | `node -v` |
-| Optional engines | `codex` / `opencode` / `claude` on PATH | `which codex opencode claude` |
+| Optional engines | `codex` / `opencode` / `agy` / `claude` on PATH | `which codex opencode agy claude` |
+| Platform | macOS / Linux verified | Windows untested |
 
 ## 1. Install
 

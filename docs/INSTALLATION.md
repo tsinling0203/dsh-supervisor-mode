@@ -9,7 +9,8 @@
 | DeepSeek Harness | `>=0.2.1-rc.1 <0.3.0`，desktop 或 web profile | 能打开 DSH |
 | Python | `>=3.9`（CLI 只用标准库） | `python3 -V` |
 | Node（仅插件） | `>=18` | `node -v` |
-| 可选引擎 | `codex` / `opencode` / `claude` 在 PATH | `which codex opencode claude` |
+| 可选引擎 | `codex` / `opencode` / `agy` / `claude` 在 PATH | `which codex opencode agy claude` |
+| 平台 | macOS / Linux 已验证 | Windows 未验证 |
 
 DSH 里需要有 `@deepseek-ai/dsh-agent-preset`（官方 preset registry）与
 `@deepseek-ai/dsh-skill-filesystem`（技能目录扫描）——desktop / web 默认都有。

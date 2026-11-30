@@ -14,7 +14,7 @@ flowchart TD
   S["Main session = Supervisor<br/>talk / dispatch / supervise / verify"]
   V["sw serve :8766<br/>/overview.json · /dashboard.html<br/>keeps patrol/agent alive"]
   C["sw CLI (bin/sw)<br/>run · dispatch · verify · continue<br/>review · plan · brief · ps · models"]
-  W["Worker process<br/>dsh headless / codex / opencode / claude"]
+  W["Worker process<br/>dsh headless / codex / opencode / agy / claude"]
   A["sw agent (event consumer)<br/>settle→review→continue<br/>quota→qwen fallback"]
   P["sw patrol (reconciliation)<br/>reap / stall alerts / idle exit"]
   R[("~/.dsh/workers<br/>registry.jsonl · jobs/&lt;job&gt;/<br/>verdict.json · review.md · notices/")]

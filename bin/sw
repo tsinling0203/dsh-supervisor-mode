@@ -2770,7 +2770,7 @@ def main(argv: list[str]) -> int:
 
     sp = add("review", cmd_review, "用 codex/claude 对某个 job 的改动做只读审查")
     sp.add_argument("job")
-    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode"], default="codex")
+    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default="codex")
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None)
     sp.add_argument("--prompt", default=None, help="覆盖默认审查提示")
@@ -2779,7 +2779,7 @@ def main(argv: list[str]) -> int:
     sp = add("plan", cmd_plan, "用 codex/claude 做规划，产出计划文档")
     sp.add_argument("goal")
     sp.add_argument("--cwd", default=None)
-    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode"], default=None)
+    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default=None)
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None)
     sp.add_argument("--prompt", default=None)

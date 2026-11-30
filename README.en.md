@@ -5,7 +5,7 @@
 > **You verify. Workers grind.**
 > A supervisor preset for DeepSeek Harness: the main session only talks, dispatches,
 > supervises and verifies — real work runs in **separate worker processes**
-> (dsh headless / codex / opencode / claude).
+> (dsh headless / codex / opencode / agy / claude).
 
 One preset + one CLI + one panel. It turns *"I asked it to do X"* into
 *"dispatched → progress visible → gate evidence → resumed on failure → closed only when it passes."*
@@ -85,7 +85,8 @@ Everything lives under `~/.dsh/workers/` as plain files: `registry.jsonl`,
 ## Requirements
 
 DSH `>=0.2.1-rc.1 <0.3.0` (desktop or web profile) · Python `>=3.9` · Node `>=18`.
-Optional engines just need `codex` / `opencode` / `claude` on `PATH`.
+Optional engines just need `codex` / `opencode` / `agy` / `claude` on `PATH`.
+Platform: **macOS / Linux verified**; Windows untested (`sw` is cross-platform, `scripts/install.sh` is bash).
 
 ## Uninstall
 

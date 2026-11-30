@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# 不依赖 LLM 的自检：语法、3.9 兼容、选档逻辑、config、dashboard、敏感信息扫描
+#   ./scripts/smoke.sh
+set -uo pipefail
+cd "$(dirname "$0")/.."
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+fail=0
+ok()  { printf '  ok    %s\n' "$*"; }
+bad() { printf '  FAIL  %s\n' "$*"; fail=1; }
+
+echo "== 语法 =="
+python3 -c "import ast;ast.parse(open('bin/sw').read())" && ok "bin/sw parses" || bad "bin/sw parses"
+/usr/bin/python3 bin/sw --help >/dev/null 2>&1 && ok "runs on /usr/bin/python3 (3.9)" || bad "python 3.9 run"
+node --check lib/index.js && ok "lib/index.js" || bad "lib/index.js"
+node -e "new Function(require('fs').readFileSync('client.js','utf8'))" && ok "client.js" || bad "client.js"
+python3 -c "
+import json
+for f in ('package.json','locale/zh-CN.json','locale/en-US.json'):
+    json.load(open(f))
+print('ok')" >/dev/null && ok "json manifests" || bad "json manifests"
+
+echo "== 选档逻辑（默认一律 dsh） =="
+python3 - <<'PY' && ok "auto_tier" || exit 1
+src = open('bin/sw').read().split('if __name__ ==')[0]
+ns = {'__name__': 'smoke'}
+exec(compile(src, 'bin/sw', 'exec'), ns)
+at = ns['auto_tier']
+assert at('把目录页间距改紧凑，只改样式') == ('lean', 'dsh', 'worker-lean.yml')
+assert at('查一下 vite 6 的文档并更新配置') == ('fast', 'dsh', 'worker-fast.yml')
+assert at('重构日期工具，修 bug')[1] == 'dsh', at('重构日期工具，修 bug')
+print('  auto_tier 正确：默认 dsh，不自动升级 codex')
+PY
+
+echo "== CLI 基本行为 =="
+export SW_HOME="$TMP/workers"
+./bin/sw doctor >/dev/null 2>&1 && ok "doctor" || bad "doctor"
+./bin/sw models | grep -q "agy" && ok "models 含 agy" || bad "models 含 agy"
+./bin/sw config set patrol.interval 90 >/dev/null && \
+  ./bin/sw config show | grep -q '"interval": 90' && ok "config set/show" || bad "config set/show"
+./bin/sw dashboard --out "$TMP/dash.html" >/dev/null && [ -s "$TMP/dash.html" ] && ok "dashboard 生成" || bad "dashboard 生成"
+./bin/sw ps >/dev/null 2>&1 && ok "ps" || bad "ps"
+
+echo "== 敏感信息 =="
+./scripts/check-secrets.sh >/dev/null && ok "check-secrets" || bad "check-secrets"
+
+echo
+[[ $fail -eq 0 ]] && echo "smoke: PASS" || echo "smoke: FAIL"
+exit $fail

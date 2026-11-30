@@ -14,7 +14,7 @@ flowchart TD
   S["主会话 = Supervisor<br/>对话 / 派发 / 监督 / 验收"]
   V["sw serve :8766<br/>/overview.json · /dashboard.html<br/>保活 patrol/agent"]
   C["sw CLI (bin/sw)<br/>run · dispatch · verify · continue<br/>review · plan · brief · ps · models"]
-  W["Worker 进程<br/>dsh headless / codex / opencode / claude"]
+  W["Worker 进程<br/>dsh headless / codex / opencode / agy / claude"]
   A["sw agent 事件消费者<br/>settle→review→continue<br/>额度耗尽→换 qwen"]
   P["sw patrol 定时对账<br/>reap / stall 告警 / 空闲自退"]
   R[("~/.dsh/workers<br/>registry.jsonl · jobs/&lt;job&gt;/<br/>verdict.json · review.md · notices/")]
