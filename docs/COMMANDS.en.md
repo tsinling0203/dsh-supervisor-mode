@@ -78,6 +78,7 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 | `qwen` / `opencode` | dsh | deepseek-v4.1-flash | high |
 | `deepseek` / `pro` | dsh | deepseek-flash / deepseek-v4-pro | – |
 | `codex` | codex | gpt-6.1-sol | high |
+| `agy` | agy | Antigravity default | optional | `agy --new-project --print`; 14–17s small tasks |
 
 ## Daemons
 

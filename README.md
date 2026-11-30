@@ -117,14 +117,15 @@ sw continue w-20261101-120000-wxyz "scenario 2 还在用本地时区，改成 UT
 
 ---
 
-## 四个执行引擎
+## 五个执行引擎
 
 | 引擎 | 命令 | 说明 |
 |---|---|---|
 | **dsh**（默认） | `sw run "…"` | **默认模型 `deepseek-v4.1-flash`**（opencode-go 线路）；自动选档：改代码→`worker-lean`（精简工具集），要联网→`worker-fast`。`--model` 可换模型，`--provider qwen\|opencode\|deepseek\|pro` 换线路 |
 | **codex** | `sw run "…" --agent codex` | `gpt-6.1-sol` + effort high，读 `~/.codex/.env` 的代理；判断力最强 |
-| **opencode** | `sw run "…" --agent opencode` | 本地私有 server，小任务约 6s |
-| **claude** | `sw run "…" --agent claude` | `claude -p --output-format stream-json` |
+| **opencode** | `sw run "…" --agent opencode` | 走 `opencode run --standalone`：**必须用私有 server**，否则工具会执行在后台 server 的目录里（我们踩过）；实测"写一个文件 + 回 DONE"这类小任务约 **6 秒** |
+| **agy** | `sw run "…" --agent agy` | Antigravity CLI：`agy --new-project --print`（同样必须 `--new-project`，否则会写进上一个项目）；`--effort low\|medium\|high\|xhigh\|max`，实测小任务 **14–17 秒** |
+| **claude** | `sw run "…" --agent claude` | `claude -p --output-format stream-json --resume` |
 
 **默认永远不会自动升级到 codex/claude/opencode**——只有你显式写 `--agent` / `--provider` 才会用。
 

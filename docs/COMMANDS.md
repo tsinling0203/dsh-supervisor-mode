@@ -107,6 +107,7 @@ sw config unset worker.provider
 | `deepseek` | dsh | deepseek-flash | – | 官方线路（当前官方模型名：`deepseek-flash` / `deepseek-v4-pro`） |
 | `pro` | dsh | deepseek-v4-pro | – | 官方 pro（更强） |
 | `codex` | codex | gpt-6.1-sol | high | 规划/审查/疑难 |
+| `agy` | agy | Antigravity 默认 | 可选 | `agy --new-project --print`，小任务 14–17s |
 
 **换模型**：`--model <id>` 会按当前线路生成一份 overlay（`jobs/<job>/overlay.yml`），无需手写 yml：
 

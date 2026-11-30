@@ -49,6 +49,11 @@ gate 管“跑得过”，review 管“对不对”。
 `deepseek-v4.1-flash`（opencode-go 线路，`reasoningEffort: high`）。想换：`--model <id>`
 （如 `--model deepseek-flash --provider deepseek` 走官方线路），或 `--provider qwen|opencode|deepseek` 换线路。
 
+**为什么 opencode / agy 要加特殊参数？**
+两者都有"当前项目/服务目录"的概念：`opencode run` 默认连后台 server，工具会在 **server 启动的目录**里执行；
+`agy` 默认复用**上一个项目**。所以 sw 固定加 `opencode --standalone` 和 `agy --new-project`，
+并把 `PWD` 指向 worker cwd——否则文件会写到别的仓库里（我们踩过，实测确认）。
+
 **会不会很贵？**
 取决于步数与引擎。实测：小任务 dsh-fast 5s、opencode 6s、codex 20–75s；
 真实长任务 40–58 步 / 9–11 分钟，prompt 缓存命中 94.7%–97.4%。

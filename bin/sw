@@ -390,6 +390,21 @@ def build_headless_cmd(meta: dict, session_id: str | None) -> list[str]:
         if not session_id:                  # resume 不接受 -C，靠进程 cwd
             cmd += ["-C", meta["cwd"]]
         return cmd
+    if agent == "agy":
+        agy = shutil.which("agy") or "agy"
+        cmd = [agy, "--output-format", "stream-json", "--dangerously-skip-permissions"]
+        if session_id:
+            cmd += ["--conversation", session_id]
+        else:
+            # 不带项目时 agy 会复用「上一个项目」的目录（踩过：文件写到别的仓库），用 cwd 建新项目
+            cmd += ["--new-project"]
+        if meta.get("model"):
+            cmd += ["--model", meta["model"]]
+        if meta.get("effort") in ("low", "medium", "high", "xhigh", "max"):
+            cmd += ["--effort", meta["effort"]]
+        if meta.get("sandbox") == "read-only":
+            cmd += ["--sandbox"]
+        return cmd
     if agent == "opencode":
         oc = shutil.which("opencode") or "opencode"
         # --standalone：用私有 server 在本进程 cwd 启动，否则会复用后台服务的工作目录
@@ -477,7 +492,10 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         tfile.write_text(task, "utf-8")
         prompt = f"任务书在 {tfile}，先完整读完它再开工。\n\n" + task[:2000]
     cmd = build_headless_cmd(meta, session_id)
-    if agent in ("codex", "claude", "opencode"):
+    if agent == "agy":
+        cmd = cmd + ["--print", prompt]
+        stdin_arg = subprocess.DEVNULL
+    elif agent in ("codex", "claude", "opencode"):
         cmd = cmd + [prompt]
         stdin_arg = subprocess.DEVNULL
     else:
@@ -553,6 +571,43 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
                     turn_error = msg
                     if mirror:
                         emit("[error] " + brief(msg, 200))
+                continue
+            if agent == "agy":
+                ev_name = obj.get("event")
+                if ev_name == "init":
+                    sid = obj.get("conversation_id") or (obj.get("init") or {}).get("conversation_id")
+                    if sid and not meta.get("session_id"):
+                        meta["session_id"] = sid
+                        rec["session_id"] = sid
+                        save_meta(d, meta)
+                        if mirror:
+                            print(json.dumps({"event": "worker_session", "job": meta["job"],
+                                              "session": sid, "agent": "agy",
+                                              "cwd": meta["cwd"]}, ensure_ascii=False), flush=True)
+                elif ev_name == "step_update":
+                    su = obj.get("step_update") or {}
+                    st = su.get("step_type")
+                    if st == "tool" and su.get("state") == "ACTIVE" and mirror:
+                        ti = (su.get("tool_info") or {}).get("parameters") or {}
+                        emit(f"[tool] {su.get('tool_name')} {brief(json.dumps(ti, ensure_ascii=False), 180)}")
+                    elif st == "agent_response":
+                        delta = su.get("text_delta")
+                        if delta and su.get("state") == "ACTIVE":
+                            final_text = final_text + delta
+                            if mirror:
+                                emit("[say] " + brief(delta, 200))
+                elif ev_name == "result":
+                    r = obj.get("result") or {}
+                    final_text = r.get("response") or final_text
+                    sid = r.get("conversation_id")
+                    if sid:
+                        meta["session_id"] = sid
+                        rec["session_id"] = sid
+                        save_meta(d, meta)
+                    if r.get("status") not in (None, "SUCCESS"):
+                        turn_error = f"agy status={r.get('status')}"
+                        if mirror:
+                            emit("[error] " + brief(turn_error, 160))
                 continue
             if agent == "opencode":
                 sid0 = obj.get("sessionID")
@@ -1695,6 +1750,8 @@ PROVIDERS = {
                  "effort": "high", "key": "OPENCODE_GO_API_KEY", "note": "opencode-go 额度"},
     "codex": {"agent": "codex", "model": "gpt-6.1-sol", "effort": "high",
               "key": None, "note": "gpt-6.1-sol（走 ~/.codex/.env 代理）"},
+    "agy": {"agent": "agy", "model": None, "effort": None, "key": None,
+            "note": "Antigravity CLI（agy --new-project --print）"},
 }
 
 
@@ -1759,7 +1816,7 @@ def cmd_models(a) -> int:
         return 0
     print(f"{'provider':10} {'引擎':6} {'模型':22} {'档位':6} {'凭据':6} 说明")
     for r in rows:
-        print(f"{r['name']:10} {r['agent']:6} {r['model']:22} {str(r['effort'] or '-'):6} "
+        print(f"{r['name']:10} {r['agent']:6} {str(r['model'] or '-'):22} {str(r['effort'] or '-'):6} "
               f"{'ok' if r['ready'] else '缺失':6} {r['note']}")
     print(f"\n当前默认：provider={cfg.get('provider') or '(自动)'} agent={cfg['agent']} "
           f"model={cfg.get('model') or '(自动)'}")
@@ -2002,7 +2059,10 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
     """跑一次「只读」agent（codex/claude/dsh），返回最终文本与会话 id。"""
     meta = {"agent": agent, "cwd": cwd, "model": model, "sandbox": sandbox, "patch": None}
     cmd = build_headless_cmd(meta, None)
-    if agent in ("codex", "claude", "opencode"):
+    if agent == "agy":
+        cmd = cmd + ["--print", prompt]
+        stdin_arg = subprocess.DEVNULL
+    elif agent in ("codex", "claude", "opencode"):
         cmd = cmd + [prompt]
         stdin_arg = subprocess.DEVNULL
     else:
@@ -2049,6 +2109,20 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
                     text = it.get("text") or text
             elif t in ("error", "turn.failed"):
                 error = obj.get("message") or (obj.get("error") or {}).get("message") or "codex error"
+        elif agent == "agy":
+            ev_name = obj.get("event")
+            if ev_name == "init":
+                session = obj.get("conversation_id") or session
+            elif ev_name == "step_update":
+                su = obj.get("step_update") or {}
+                if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                    text = (text + su["text_delta"]) if su.get("state") != "DONE" else text
+            elif ev_name == "result":
+                r = obj.get("result") or {}
+                text = r.get("response") or text
+                session = r.get("conversation_id") or session
+                if r.get("status") not in (None, "SUCCESS"):
+                    error = f"agy status={r.get('status')}"
         elif agent == "opencode":
             if t == "text":
                 text = (obj.get("part") or {}).get("text") or text
@@ -2582,7 +2656,7 @@ def main(argv: list[str]) -> int:
 
     sp = add("dispatch", cmd_dispatch, "派发一个 worker（后台 dsh headless 进程 + Registry 登记）")
     sp.add_argument("task", help="worker 任务文本")
-    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode"], default=None)
+    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode", "agy"], default=None)
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None, help="思考档位（codex: model_reasoning_effort）")
     sp.add_argument("--sandbox", default=None, choices=["read-only", "workspace-write", "danger-full-access"])
@@ -2597,7 +2671,7 @@ def main(argv: list[str]) -> int:
 
     sp = add("run", cmd_run, "前台跑 worker（放进 dsh 后台 job：面板可见 + 完成自动通知 + job_output 取结果）")
     sp.add_argument("task", help="worker 任务文本")
-    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode"], default=None,
+    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode", "agy"], default=None,
                     help="worker 引擎：dsh headless / codex exec / claude -p / opencode run")
     sp.add_argument("--model", default=None, help="引擎模型（codex: -m，claude: --model）")
     sp.add_argument("--effort", default=None, help="思考档位（codex: model_reasoning_effort）")

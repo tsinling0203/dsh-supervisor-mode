@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4 — 2026-11-30
+
+- 新增 **agy（Antigravity CLI）** 引擎：`sw run --agent agy`，事件流解析（init/step_update/result）、会话续跑、
+  `--new-project` 锁定 cwd（否则会写进上一个项目，已实测修正）
+- 文档修正 **opencode** 的说明：为什么必须 `--standalone`（否则工具落在后台 server 的目录里）、
+  6s 是什么任务的实测值
+- FAQ（中英）补充"为什么 opencode / agy 要加特殊参数"
+- `sw models` 增加 agy 行
+
 ## 1.0.3 — 2026-11-30
 
 - **全部文档中英双语**：`docs/{architecture,INSTALLATION,COMMANDS,FAQ}.en.md`

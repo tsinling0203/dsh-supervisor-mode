@@ -43,6 +43,12 @@ automatic actions. Unread counts are per session, never mixed.
 **Mobile?**
 Works well: dispatch, answer one line, end the turn; the completion notice wakes you up.
 
+**Why do opencode / agy need special flags?**
+Both keep a "current project / server directory": `opencode run` talks to a background server, so tools execute
+in the **server's** directory; `agy` reuses the **previous project**. sw therefore always passes
+`opencode --standalone` and `agy --new-project`, and pins `PWD` to the worker cwd — otherwise files land in
+another repository (we hit this and verified the fix).
+
 **Cost?**
 Depends on steps and engine. Measured: small tasks 5s (dsh), 6s (opencode), 20–75s (codex);
 real tasks 40–58 steps / 9–11 min with 94.7%–97.4% prompt-cache hit rate.

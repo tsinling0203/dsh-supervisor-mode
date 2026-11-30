@@ -117,3 +117,4 @@ and `sw plan` / `sw review` default to `--bg` so they never block the conversati
 | opencode | dsh | deepseek-v4.1-flash | high | opencode quota |
 | deepseek / pro | dsh | deepseek-flash / deepseek-v4-pro | – | official route |
 | codex | codex | gpt-6.1-sol | high | planning / review / hard tasks |
+| agy | agy | Antigravity default | optional | general CLI, `--new-project` pins cwd |

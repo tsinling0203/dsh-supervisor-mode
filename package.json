@@ -1,6 +1,6 @@
 {
   "name": "dsh-supervisor-mode",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "监督模式：你验收，它执行。DSH 预设 + sw CLI + Workers 面板——主会话只做派发·监督·验收，执行交给独立 worker 进程（dsh / codex / opencode / claude），每个任务都要过可复跑的 gate。",
   "type": "module",
   "main": "lib/index.js",
@@ -38,21 +38,23 @@
   ],
   "license": "MIT",
   "keywords": [
+    "agent-preset",
+    "agy",
+    "antigravity",
+    "claude",
+    "codex",
     "deepseek",
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
     "dsh-preset",
-    "agent-preset",
-    "supervisor",
-    "worker",
+    "opencode",
     "orchestration",
     "subagent",
-    "codex",
-    "opencode",
-    "claude",
-    "监督模式",
-    "worker 编排"
+    "supervisor",
+    "worker",
+    "worker 编排",
+    "监督模式"
   ],
   "repository": {
     "type": "git",
@@ -79,7 +81,7 @@
     },
     "install": {
       "preferred": "tarball",
-      "tarball": "https://github.com/tsinling0203/dsh-supervisor-mode/releases/download/v1.0.3/dsh-supervisor-mode-1.0.3.tgz",
+      "tarball": "https://github.com/tsinling0203/dsh-supervisor-mode/releases/download/v1.0.4/dsh-supervisor-mode-1.0.4.tgz",
       "git": "https://github.com/tsinling0203/dsh-supervisor-mode.git"
     },
     "compatibility": {

@@ -69,8 +69,9 @@ when the job settles.
 |---|---|---|
 | **dsh** (default) | `sw run "…"` | **default model `deepseek-v4.1-flash`** (opencode-go route); auto tier: edits → `worker-lean`, web needs → `worker-fast`. `--model` overrides the model, `--provider qwen\|opencode\|deepseek\|pro` switches route |
 | codex | `sw run "…" --agent codex` | `gpt-6.1-sol` + high effort, honours `~/.codex/.env` proxy |
-| opencode | `sw run "…" --agent opencode` | local private server, ~6s small tasks |
-| claude | `sw run "…" --agent claude` | `claude -p --output-format stream-json` |
+| opencode | `sw run "…" --agent opencode` | runs `opencode run --standalone`: it **needs a private server**, otherwise tools execute inside the background server's directory (we hit this); a "write one file + reply DONE" task takes ~**6s** |
+| agy | `sw run "…" --agent agy` | Antigravity CLI: `agy --new-project --print` (also needs `--new-project`, or it writes into the previous project); `--effort low\|medium\|high\|xhigh\|max`; small tasks ~**14–17s** |
+| claude | `sw run "…" --agent claude` | `claude -p --output-format stream-json --resume` |
 
 Nothing escalates to codex/claude/opencode automatically — only explicit flags do.
 Planning/review default to codex: `sw plan "…" --bg`, `sw review <job> --bg`.
