@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1260" viewBox="0 0 1280 1260" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1350" viewBox="0 0 1280 1350" role="img" aria-labelledby="title desc">
 <title id="title">监督模式架构与反馈回路</title>
-<desc id="desc">用户向主会话提供需求、项目目录和验收条件，主会话向用户返回进度、验收结论与产物。主会话通过 sw CLI 派发 worker。worker 将事件、结果与错误返回 CLI，DSH 后台任务完成通知主会话。事件消费、错误处置、定时巡检读取任务记录，产生通知，错误处置按配置通过 CLI 续跑。主会话读取通知并决定下一步。面板定时读取状态。</desc>
+<desc id="desc">主流程自上而下排列，用户输入位于顶部居中，依次经过主会话、sw CLI、worker 和本地任务记录。事件反馈、错误处置和定时检查读取任务记录，反馈路径从两侧返回主会话或执行入口。主会话向用户汇报进度、验收结果与产物。</desc>
 <defs>
 <marker id="control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#3465b4"/></marker>
 <marker id="event" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#237b68"/></marker>
@@ -12,10 +12,10 @@
 text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;fill:#22334a}
 .title{font-size:26px;font-weight:700}.heading{font-size:19px;font-weight:650}.body{font-size:15px}.small{font-size:13px;fill:#5c6d82}.label{font-size:13px;font-weight:600;paint-order:stroke;stroke:#fff;stroke-width:7px;stroke-linejoin:round}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 </style>
-<rect width="1280" height="1260" fill="#fff"/>
+<rect width="1280" height="1350" fill="#fff"/>
 
 <text x="64" y="45" class="title">dsh-supervisor-mode</text>
-<text x="64" y="75" class="body">用户输入、任务派发、执行反馈与验收汇报形成闭环</text>
+<text x="64" y="75" class="body">从用户输入到任务执行，再将进度与验收结果反馈给用户</text>
 <line x1="720" y1="70" x2="742" y2="70" stroke="#3465b4" stroke-width="2"/>
 <text x="750" y="75" class="small">派发与控制</text>
 <line x1="865" y1="70" x2="887" y2="70" stroke="#237b68" stroke-width="2"/>
@@ -24,90 +24,85 @@ text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 <text x="1040" y="75" class="small">错误与续跑</text>
 <line x1="1150" y1="70" x2="1172" y2="70" stroke="#7661a5" stroke-width="2"/>
 <text x="1180" y="75" class="small">定时检查</text>
-<g id="user-interaction">
-<rect x="64" y="120" width="320" height="84" rx="12" fill="#edf7ff" stroke="#9ab3da" stroke-width="1.5"/>
-<text x="88" y="151" class="heading">用户输入 · DSH 对话</text>
-<text x="88" y="181" class="body">需求 · 项目目录 · 验收条件</text>
-<path d="M160 204 V280" fill="none" stroke="#3465b4" stroke-width="2" marker-end="url(#control)"/>
-<text x="148" y="247" class="label" style="fill:#3465b4" text-anchor="end">提交需求</text>
-<path d="M288 280 V204" fill="none" stroke="#237b68" stroke-width="2" marker-end="url(#event)"/>
-<text x="300" y="236" class="label" style="fill:#237b68">返回进度、验收结论</text>
-<text x="300" y="258" class="label" style="fill:#237b68">与产物路径</text>
-</g>
-<g id="execution-and-feedback" transform="translate(0 150)">
-<path d="M384 166 H480" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
-<path d="M800 166 H896" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
-<path d="M896 232 H800" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
-<path d="M480 232 H384" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
-<path d="M640 270 V352" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
-<path d="M224 467 V560" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
-<path d="M640 467 V560" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
-<path d="M992 467 V560" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#timer)"/>
-<path d="M1120 560 V467" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#timer)"/>
-<path d="M800 640 H864 V546 H1232 V312 H736 V270" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
-<path d="M224 718 V820" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
-<path d="M640 718 V820" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
-<path d="M1056 718 V820" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" marker-end="url(#timer)"/>
-<path d="M64 866 H32 V208 H64" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
-<path d="M1216 408 H1248 V1018 H1216" fill="none" stroke="#748397" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#muted)"/>
-<rect x="64" y="130" width="320" height="140" rx="12" fill="#f3f7fe" stroke="#9ab3da" stroke-width="1.5"/>
-<text x="88" y="164" class="heading">主会话 · Supervisor</text>
-<text x="88" y="193" class="body">理解需求 · 派发 · 监督 · 验收</text>
-<text x="88" y="221" class="body">读取进度与通知，决定下一步</text>
-<text x="88" y="248" class="mono">sw brief / verify / continue / inbox</text>
-<rect x="480" y="130" width="320" height="140" rx="12" fill="#f3f7fe" stroke="#9ab3da" stroke-width="1.5"/>
-<text x="504" y="164" class="heading">sw CLI · 任务执行与验收</text>
-<text x="504" y="193" class="mono">run / dispatch / continue / verify</text>
-<text x="504" y="221" class="body">采集输出 · 记录状态 · 运行 gate</text>
-<text x="504" y="248" class="small">sw run 由 DSH 后台 job 托管</text>
-<rect x="896" y="130" width="320" height="140" rx="12" fill="#f7f9fc" stroke="#b3c0d2" stroke-width="1.5"/>
-<text x="920" y="164" class="heading">Worker · 独立进程与会话</text>
-<text x="920" y="193" class="body">dsh headless（默认）</text>
-<text x="920" y="221" class="mono">codex / opencode / agy / claude</text>
-<text x="920" y="248" class="small">执行任务，返回事件、结果与错误</text>
-<text x="432" y="153" class="label" style="fill:#3465b4" text-anchor="middle">派发</text>
-<text x="848" y="153" class="label" style="fill:#3465b4" text-anchor="middle">启动 / 续跑</text>
-<text x="848" y="253" class="label" style="fill:#237b68" text-anchor="middle">执行反馈</text>
-<text x="432" y="253" class="label" style="fill:#237b68" text-anchor="middle">job 完成通知</text>
-<text x="624" y="315" class="label" style="fill:#3465b4" text-anchor="end">写入任务状态 / 事件 / 验收结论</text>
-<rect x="64" y="352" width="1152" height="115" rx="12" fill="#f7f9fc" stroke="#b3c0d2" stroke-width="1.5"/>
-<text x="88" y="386" class="heading">本地任务记录 · ~/.dsh/workers/</text>
-<text x="88" y="416" class="mono">registry.jsonl · jobs/&lt;job&gt;/meta.json · r*/events.jsonl · mirror.log · result.md</text>
-<text x="88" y="443" class="body">verdict.json 保存 gate 证据；review.md 保存可选审查结论；错误随 outcome 与轮次记录落盘</text>
-<text x="224" y="518" class="label" style="fill:#237b68" text-anchor="middle">增量读取 registry 事件</text>
-<text x="640" y="518" class="label" style="fill:#b15b31" text-anchor="middle">检查 outcome / verdict</text>
-<text x="978" y="500" class="label" style="fill:#7661a5" text-anchor="end">定时采样</text>
-<text x="1134" y="534" class="label" style="fill:#7661a5">写回告警 / reap</text>
-<rect x="64" y="560" width="320" height="158" rx="12" fill="#f1faf6" stroke="#96bfaf" stroke-width="1.5"/>
-<text x="88" y="594" class="heading">事件反馈 · sw agent</text>
-<text x="88" y="624" class="body">消费 settle / review 等事件</text>
-<text x="88" y="652" class="body">按配置触发审查，整理任务通知</text>
-<text x="88" y="681" class="small">默认每 1 秒读取新增事件</text>
-<text x="88" y="703" class="small">首次启动从 registry 末尾开始</text>
-<rect x="480" y="560" width="320" height="158" rx="12" fill="#fff7f1" stroke="#d4ac91" stroke-width="1.5"/>
-<text x="504" y="594" class="heading">错误处置 · sw agent</text>
-<text x="504" y="624" class="body">执行失败 / 超时 / gate 失败</text>
-<text x="504" y="652" class="body">按 pipeline 配置与轮次上限续跑</text>
-<text x="504" y="681" class="small">审查 FAIL 可触发修正；记录差异</text>
-<text x="504" y="703" class="small">自动处置达到上限后保留通知</text>
-<rect x="896" y="560" width="320" height="158" rx="12" fill="#f7f4fc" stroke="#b8a8d1" stroke-width="1.5"/>
-<text x="920" y="594" class="heading">定时检查 · sw patrol</text>
-<text x="920" y="624" class="body">默认每 120 秒采样进度与进程</text>
-<text x="920" y="652" class="body">进程退出 → reap 并写回状态</text>
-<text x="920" y="681" class="small">默认 10 分钟无新事件 → 告警</text>
-<text x="920" y="703" class="small">写 progress.jsonl / stalled 事件</text>
-<text x="785" y="300" class="label" style="fill:#b15b31" text-anchor="middle">按配置 sw continue → 新一轮执行</text>
-<text x="224" y="796" class="label" style="fill:#237b68" text-anchor="middle">完成 / 审查结果</text>
-<text x="640" y="796" class="label" style="fill:#b15b31" text-anchor="middle">失败与修正差异</text>
-<text x="1056" y="796" class="label" style="fill:#7661a5" text-anchor="middle">停滞 / 进程退出</text>
-<rect x="64" y="820" width="1152" height="92" rx="12" fill="#f1faf6" stroke="#96bfaf" stroke-width="1.5"/>
-<text x="88" y="853" class="heading">反馈到主会话 · notices/&lt;owner&gt;.jsonl</text>
-<text x="88" y="883" class="body">sw inbox 读取完成、错误与巡检告警；detached 任务配合后台 sw wait 等待终态，由 DSH job 通知主会话</text>
-<text x="16" y="535" class="label" style="fill:#237b68" text-anchor="middle" transform="rotate(-90 16 535)">主会话读取通知 → 判断差异 → 验收 / 续跑 / 取消</text>
-<rect x="64" y="970" width="1152" height="88" rx="12" fill="#f7f9fc" stroke="#d5deea" stroke-width="1.5"/>
-<text x="88" y="1003" class="heading">定时观测 · sw serve → Workers 面板 / HTML 看板</text>
-<text x="88" y="1033" class="body">读取本地任务记录；Workers 面板展开时每 2 秒刷新、收起时每 5 秒刷新；面板请求同时触发守护进程保活</text>
-<text x="1268" y="735" class="small" text-anchor="middle" transform="rotate(-90 1268 735)">读取任务记录 → 更新面板</text>
-<text x="64" y="1090" class="small">事件与错误处置同属 sw agent；主会话读取通知；后台 sw run 完成时由 DSH job 通知主会话。</text>
-</g>
+<path id="user-to-supervisor" d="M640 180 V228" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
+<path id="supervisor-to-cli" d="M640 320 V368" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
+<path id="cli-to-worker" d="M640 460 V508" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
+<path id="execution-to-records" d="M640 604 V660" fill="none" stroke="#3465b4" stroke-width="2" stroke-linejoin="round" marker-end="url(#control)"/>
+<path id="report-to-user" d="M400 254 H340 V142 H400" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="completion-to-supervisor" d="M880 414 H936 V274 H880" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="worker-to-cli" d="M400 556 H344 V414 H400" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="records-to-events" d="M224 756 V832" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="records-to-errors" d="M640 756 V832" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
+<path id="patrol-read" d="M992 756 V832" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#timer)"/>
+<path id="patrol-write-back" d="M1120 832 V756" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#timer)"/>
+<path id="retry-to-cli" d="M800 908 H848 V800 H1232 V450 H880" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
+<path id="event-notice" d="M224 984 V1064" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="error-notice" d="M640 984 V1064" fill="none" stroke="#b15b31" stroke-width="2" stroke-linejoin="round" marker-end="url(#error)"/>
+<path id="patrol-notice" d="M1056 984 V1064" fill="none" stroke="#7661a5" stroke-width="2" stroke-linejoin="round" marker-end="url(#timer)"/>
+<path id="notices-to-supervisor" d="M64 1106 H32 V296 H400" fill="none" stroke="#237b68" stroke-width="2" stroke-linejoin="round" marker-end="url(#event)"/>
+<path id="records-to-panel" d="M1216 710 H1250 V1252 H1216" fill="none" stroke="#748397" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#muted)"/>
+<rect id="user-input" x="400" y="104" width="480" height="76" rx="12" fill="#edf7ff" stroke="#9ab3da" stroke-width="1.5"/>
+<text x="640" y="135" class="heading" text-anchor="middle">用户输入 · DSH 对话</text>
+<text x="640" y="162" class="body" text-anchor="middle">需求 · 项目目录 · 验收条件</text>
+<text x="624" y="210" class="label" style="fill:#3465b4" text-anchor="end">提交需求</text>
+<rect id="supervisor" x="400" y="228" width="480" height="92" rx="12" fill="#f3f7fe" stroke="#9ab3da" stroke-width="1.5"/>
+<text x="640" y="259" class="heading" text-anchor="middle">主会话 · Supervisor</text>
+<text x="640" y="285" class="body" text-anchor="middle">理解需求 · 派发 · 监督 · 验收 · 汇报</text>
+<text x="640" y="307" class="mono" text-anchor="middle">sw brief / verify / continue / inbox</text>
+<text x="624" y="350" class="label" style="fill:#3465b4" text-anchor="end">派发任务 / 复跑验收</text>
+<text x="324" y="194" class="label" style="fill:#237b68" text-anchor="end">汇报进度、验收结论</text>
+<text x="324" y="216" class="label" style="fill:#237b68" text-anchor="end">与产物路径</text>
+<rect id="cli" x="400" y="368" width="480" height="92" rx="12" fill="#f3f7fe" stroke="#9ab3da" stroke-width="1.5"/>
+<text x="640" y="399" class="heading" text-anchor="middle">sw CLI · 执行入口与验收</text>
+<text x="640" y="425" class="mono" text-anchor="middle">run / dispatch / continue / verify</text>
+<text x="640" y="448" class="small" text-anchor="middle">sw run 由 DSH 后台 job 托管，执行结束后运行 gate</text>
+<text x="624" y="490" class="label" style="fill:#3465b4" text-anchor="end">启动 / 续跑</text>
+<text x="952" y="337" class="label" style="fill:#237b68">DSH 后台 job</text>
+<text x="952" y="359" class="label" style="fill:#237b68">完成通知</text>
+<rect id="worker" x="400" y="508" width="480" height="96" rx="12" fill="#f7f9fc" stroke="#b3c0d2" stroke-width="1.5"/>
+<text x="640" y="539" class="heading" text-anchor="middle">Worker · 独立进程与会话</text>
+<text x="640" y="566" class="body" text-anchor="middle">执行代码修改、测试和其他任务</text>
+<text x="640" y="590" class="mono" text-anchor="middle">dsh（默认） / codex / opencode / agy / claude</text>
+<text x="328" y="484" class="label" style="fill:#237b68" text-anchor="end">事件 / 结果 / 错误</text>
+<text x="328" y="506" class="label" style="fill:#237b68" text-anchor="end">反馈给执行器</text>
+<text x="624" y="637" class="label" style="fill:#3465b4" text-anchor="end">状态 / 日志 / 验收证据经 sw 落盘</text>
+<rect id="task-records" x="64" y="660" width="1152" height="96" rx="12" fill="#f7f9fc" stroke="#b3c0d2" stroke-width="1.5"/>
+<text x="88" y="692" class="heading">本地任务记录 · ~/.dsh/workers/</text>
+<text x="88" y="718" class="mono">registry.jsonl · jobs/&lt;job&gt;/meta.json · r*/events.jsonl · mirror.log · result.md</text>
+<text x="88" y="742" class="body">sw 采集执行反馈并保存记录；verdict.json 保存 gate 证据；review.md 保存可选审查结论</text>
+<text x="224" y="803" class="label" style="fill:#237b68" text-anchor="middle">增量读取 registry 事件</text>
+<text x="624" y="803" class="label" style="fill:#b15b31" text-anchor="end">检查 outcome / verdict</text>
+<text x="978" y="786" class="label" style="fill:#7661a5" text-anchor="end">定时采样</text>
+<text x="1134" y="821" class="label" style="fill:#7661a5">写回告警 / reap</text>
+<text x="1070" y="438" class="label" style="fill:#b15b31" text-anchor="middle">按配置 sw continue → 新一轮执行</text>
+<rect id="event-feedback" x="64" y="832" width="320" height="152" rx="12" fill="#f1faf6" stroke="#96bfaf" stroke-width="1.5"/>
+<text x="88" y="864" class="heading">事件反馈 · sw agent</text>
+<text x="88" y="892" class="body">消费 settle / review 等事件</text>
+<text x="88" y="920" class="body">按配置触发审查，整理任务通知</text>
+<text x="88" y="947" class="small">默认每 1 秒读取新增事件</text>
+<text x="88" y="969" class="small">首次启动从 registry 末尾开始</text>
+<rect id="error-feedback" x="480" y="832" width="320" height="152" rx="12" fill="#fff7f1" stroke="#d4ac91" stroke-width="1.5"/>
+<text x="504" y="864" class="heading">错误处置 · sw agent</text>
+<text x="504" y="892" class="body">执行失败 / 超时 / gate 失败</text>
+<text x="504" y="920" class="body">按 pipeline 配置与轮次上限续跑</text>
+<text x="504" y="947" class="small">审查 FAIL 可触发修正，记录差异</text>
+<text x="504" y="969" class="small">自动处置达到上限后保留通知</text>
+<rect id="periodic-checks" x="896" y="832" width="320" height="152" rx="12" fill="#f7f4fc" stroke="#b8a8d1" stroke-width="1.5"/>
+<text x="920" y="864" class="heading">定时检查 · sw patrol</text>
+<text x="920" y="892" class="body">默认每 120 秒采样进度与进程</text>
+<text x="920" y="920" class="body">进程退出 → reap 并写回状态</text>
+<text x="920" y="947" class="small">默认 10 分钟无新事件 → 告警</text>
+<text x="920" y="969" class="small">写 progress.jsonl / stalled 事件</text>
+<text x="224" y="1038" class="label" style="fill:#237b68" text-anchor="middle">完成 / 审查结果</text>
+<text x="640" y="1038" class="label" style="fill:#b15b31" text-anchor="middle">失败与修正差异</text>
+<text x="1056" y="1038" class="label" style="fill:#7661a5" text-anchor="middle">停滞 / 进程退出</text>
+<rect id="notices" x="64" y="1064" width="1152" height="84" rx="12" fill="#f1faf6" stroke="#96bfaf" stroke-width="1.5"/>
+<text x="88" y="1096" class="heading">反馈到主会话 · notices/&lt;owner&gt;.jsonl</text>
+<text x="88" y="1125" class="body">sw inbox 读取完成、错误与巡检告警；detached 任务配合后台 sw wait 等待终态，由 DSH job 通知主会话</text>
+<text x="16" y="705" class="label" style="fill:#237b68" text-anchor="middle" transform="rotate(-90 16 705)">读取通知 → 判断差异 → 验收 / 续跑 / 取消</text>
+<rect id="panel" x="64" y="1208" width="1152" height="80" rx="12" fill="#f7f9fc" stroke="#d5deea" stroke-width="1.5"/>
+<text x="88" y="1239" class="heading">定时观测 · sw serve → Workers 面板 / HTML 看板</text>
+<text x="88" y="1267" class="body">读取任务记录；Workers 面板展开时每 2 秒刷新，收起时每 5 秒刷新；面板请求触发守护进程保活</text>
+<text x="1268" y="1035" class="small" text-anchor="middle" transform="rotate(-90 1268 1035)">读取任务记录 → 更新面板</text>
+<text x="64" y="1324" class="small">事件与错误处置同属 sw agent；主会话读取通知；后台 sw run 完成时由 DSH job 通知主会话。</text>
 </svg>
