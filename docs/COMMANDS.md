@@ -1,5 +1,7 @@
 # 命令参考
 
+**中文** · [English](COMMANDS.en.md)
+
 `sw` 是单文件 Python CLI（3.9+，无第三方依赖）。所有命令都支持 `--home <dir>`（或 `$SW_HOME`）指向别的状态根目录，便于隔离测试。
 
 ```

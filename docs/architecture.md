@@ -1,5 +1,7 @@
 # 当前架构（supervisor / worker 模式）
 
+**中文** · [English](architecture.en.md)
+
 最后更新：2026-11-19 · 由 `sw` CLI + 两个 Cordis bundle 组成
 
 ## 1. 全景

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.3 — 2026-11-30
+
+- **全部文档中英双语**：`docs/{architecture,INSTALLATION,COMMANDS,FAQ}.en.md`
+- README（中/英）把架构图作为满宽 SVG + mermaid 流程图直接嵌在首页
+- 各文档顶部加 `中文 · English` 切换
+
 ## 1.0.2 — 2026-11-30
 
 - **README.md 改为中文主版**，英文移至 `README.en.md`（GitHub 首页直接是中文）

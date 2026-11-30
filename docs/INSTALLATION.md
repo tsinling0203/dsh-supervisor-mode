@@ -1,5 +1,7 @@
 # 安装与排障
 
+**中文** · [English](INSTALLATION.en.md)
+
 ## 0. 前置
 
 | 项 | 要求 | 检查 |

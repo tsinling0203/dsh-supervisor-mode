@@ -1,6 +1,6 @@
 # dsh-supervisor-mode
 
-**English** · [中文](README.md) · [Install](docs/INSTALLATION.md) · [Commands](docs/COMMANDS.md) · [Architecture](docs/architecture.md) · [FAQ](docs/FAQ.md)
+**English** · [中文](README.md) · [Install](docs/INSTALLATION.en.md) · [Commands](docs/COMMANDS.en.md) · [Architecture](docs/architecture.en.md) · [FAQ](docs/FAQ.en.md)
 
 > **You verify. Workers grind.**
 > A supervisor preset for DeepSeek Harness: the main session only talks, dispatches,
@@ -95,10 +95,10 @@ plugin_manager(action: remove_bundle, target: dsh-supervisor-mode)
 
 ## Docs
 
-- [docs/INSTALLATION.md](docs/INSTALLATION.md) — install paths, verification, troubleshooting
-- [docs/COMMANDS.md](docs/COMMANDS.md) — every `sw` command
-- [docs/architecture.md](docs/architecture.md) — components, data flow, self-healing
-- [docs/FAQ.md](docs/FAQ.md) — common questions and pitfalls
+- [docs/INSTALLATION.en.md](docs/INSTALLATION.en.md) — install paths, verification, troubleshooting
+- [docs/COMMANDS.en.md](docs/COMMANDS.en.md) — every `sw` command
+- [docs/architecture.en.md](docs/architecture.en.md) — components, data flow, self-healing
+- [docs/FAQ.en.md](docs/FAQ.en.md) — common questions and pitfalls
 
 ## Privacy
 

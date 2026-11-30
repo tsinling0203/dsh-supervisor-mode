@@ -7,7 +7,20 @@
 
 **中文** · [English](README.en.md) · [安装](docs/INSTALLATION.md) · [命令](docs/COMMANDS.md) · [架构](docs/architecture.md) · [FAQ](docs/FAQ.md)
 
-![监督模式架构](docs/shots/architecture.svg)
+<img src="docs/shots/architecture.svg" alt="架构图" width="100%">
+
+```mermaid
+flowchart LR
+  U([用户]) -->|需求| S["主会话 Supervisor<br/>派发 · 监督 · 验收"]
+  S -->|"sw run（后台 job）"| W["Worker 进程<br/>dsh / codex / opencode / claude"]
+  W -->|"events / mirror / result"| R[("~/.dsh/workers<br/>证据落盘")]
+  R -->|"settle"| S
+  S -->|"sw verify（复跑 gate）"| G{"gate 通过?"}
+  G -->|"fail：sw continue 续跑"| W
+  G -->|"pass"| S
+  S -->|"job / outcome / verdict / 产物"| U
+```
+
 
 一句话说清它是什么：**一个预设 + 一个 CLI + 一个面板**，把「我让它做 → 它说做完了」变成
 「派出去 → 有进度 → 有 gate 证据 → 没过就续跑 → 过了才收」。
@@ -241,3 +254,12 @@ plugin_manager(action: remove_bundle, target: dsh-supervisor-mode)
 ## License
 
 MIT · 见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)
+
+## 文档
+
+| 文档 | 中文 | English |
+|---|---|---|
+| 安装与排障 | [INSTALLATION.md](docs/INSTALLATION.md) | [INSTALLATION.en.md](docs/INSTALLATION.en.md) |
+| 命令参考 | [COMMANDS.md](docs/COMMANDS.md) | [COMMANDS.en.md](docs/COMMANDS.en.md) |
+| 架构 | [architecture.md](docs/architecture.md) | [architecture.en.md](docs/architecture.en.md) |
+| FAQ | [FAQ.md](docs/FAQ.md) | [FAQ.en.md](docs/FAQ.en.md) |
