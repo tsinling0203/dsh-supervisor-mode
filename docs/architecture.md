@@ -4,39 +4,57 @@
 
 ## 1. 全景
 
+![架构图](shots/architecture.svg)
+
+```mermaid
+flowchart TD
+  UI["DSH Web UI<br/>会话 · 模式选择器「监督模式」 · Workers 面板"]
+  S["主会话 = Supervisor<br/>对话 / 派发 / 监督 / 验收"]
+  V["sw serve :8766<br/>/overview.json · /dashboard.html<br/>保活 patrol/agent"]
+  C["sw CLI (bin/sw)<br/>run · dispatch · verify · continue<br/>review · plan · brief · ps · models"]
+  W["Worker 进程<br/>dsh headless / codex / opencode / claude"]
+  A["sw agent 事件消费者<br/>settle→review→continue<br/>额度耗尽→换 qwen"]
+  P["sw patrol 定时对账<br/>reap / stall 告警 / 空闲自退"]
+  R[("~/.dsh/workers<br/>registry.jsonl · jobs/&lt;job&gt;/<br/>verdict.json · review.md · notices/")]
+
+  UI -->|"bash(run_in_background)"| S
+  UI -.->|"GET /overview.json"| V
+  S -->|"sw run / verify / continue"| C
+  V -.->|"读 registry"| C
+  C -->|"spawn"| W
+  C -->|"事件"| A
+  C -->|"定时 120s"| P
+  W -->|"写 events / mirror / result"| R
+  A --> R
+  P --> R
+  R -.->|"settle → 唤醒主会话"| S
 ```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ dsh Web UI（Electron）                                                        │
-│   会话列表 · 对话 · 模式选择器〔监督模式〕                     │
-│   Workers 面板（header.utilities，来自 @local/dsh-workers-panel）              │
-└───────────┬──────────────────────────────────────────────┬───────────────────┘
-            │ 工具调用：bash(run_in_background)              │ fetch /overview.json (5s)
-            ▼                                              ▼
-   ┌──────────────────────────┐                  ┌────────────────────────┐
-   │ 主会话 = Supervisor       │                  │ sw serve  :8766        │
-   │ persona：五步循环          │                  │  /overview.json (CORS) │
-   │ 不亲自干活，只派发/验收     │                  │  /dashboard.html       │
-   └────┬─────────────────────┘                  │  顺带保活 patrol/agent  │
-        │ sw run / wait / verify / review --bg      └───────────┬────────────┘
-        ▼                                                      │ 读
-┌───────────────────────────────────────────────────────────┐   │
-│ sw CLI（bin/sw，python3 单文件，零依赖）                    │◄──┘
-│  run · dispatch · verify · continue · review --bg · plan --bg│
-│  brief · ps · progress · models · config · dashboard          │
-│  inbox · notify · patrol · agent · serve · reap · cancel      │
-└──┬───────────────┬───────────────────┬──────────────────────┘
-   │ spawn          │ 事件(registry)     │ 定时(120s)
-   ▼                ▼                   ▼
-┌────────────┐  ┌──────────────┐  ┌──────────────┐
-│ Worker 进程 │  │ sw agent     │  │ sw patrol    │
-│ dsh headless│ │ 事件消费者     │  │ 对账：reap    │
-│ codex exec  │ │ settle→review │  │ stall 告警    │
-│ opencode run│ │ quota→fallback│  │ 空闲自退      │
-│ claude -p   │ │ fail→continue │  └──────────────┘
-└─────┬──────┘  └──────────────┘
-      │ 写
-      ▼
-~/.dsh/workers/    registry.jsonl · jobs/<job>/{meta,r1..rN,verdict,review,mirror} · notices/ · plans/ · config.json
+
+### 一次任务的路径
+
+```mermaid
+sequenceDiagram
+  participant U as 用户
+  participant S as 主会话 (Supervisor)
+  participant C as sw CLI
+  participant W as Worker 进程
+  participant G as gate / review
+
+  U->>S: 需求
+  S->>S: 判断要不要派（≤3 次工具调用、≤2 分钟 → 自己做）
+  S->>C: sw run "任务书" --cwd R --verify "pytest -q"（后台 job）
+  C->>W: spawn（自动选档：lean / fast / codex）
+  S-->>U: 「已派 w-…，预计 N 分钟」并结束本轮
+  W-->>C: events.jsonl / mirror.log（[think]/[tool]/[result]/[say]）
+  W->>C: settled + result.md
+  C->>G: sw verify（复跑 gate）→ verdict.json
+  G-->>C: pass / fail
+  alt verdict = fail
+    C->>W: sw continue（同一 session/thread）→ 回到 gate
+  else pass
+    C-->>S: settle 事件 → 唤醒
+    S->>U: job / outcome / verdict / 产物路径
+  end
 ```
 
 ## 2. 组件职责

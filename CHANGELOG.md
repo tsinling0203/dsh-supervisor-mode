@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2 — 2026-11-30
+
+- **README.md 改为中文主版**，英文移至 `README.en.md`（GitHub 首页直接是中文）
+- 新增**架构图** `docs/shots/architecture.svg`（分层泳道图），README 与 `docs/architecture.md` 引用
+- `docs/architecture.md` 增加 **mermaid** 全景图与一次任务的时序图（GitHub 原生渲染）
+- Workers 面板截图独立成节，说明每个字段含义
+
 ## 1.0.1 — 2026-11-30
 
 - **默认 worker 模型改为 `deepseek-v4.1-flash`**（opencode-go 线路），不再默认 `deepseek-chat`
