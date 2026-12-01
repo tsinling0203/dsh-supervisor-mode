@@ -21,6 +21,7 @@ sw run "use IANA zones in src/utils/date.ts, pass tests, reply DONE" \
 | `--cwd <dir>` | worker working directory |
 | `--verify "<cmd>"` | re-runnable gate (runs automatically after settle) |
 | `--expect <glob>` | artifact glob, repeatable |
+| `--protect-tests` | save a test structure baseline before work; audit removed tests, fewer assertions and new skip/only/todo markers |
 | `--timeout <sec>` | worker timeout (0 = none) |
 | `--agent dsh\|codex\|claude\|opencode` | engine, default dsh |
 | `--provider deepseek\|qwen\|opencode\|codex\|pro` | quota route (auto-generates an overlay) |
@@ -52,11 +53,36 @@ attach a wake-up job: `sw wait <job> --timeout 3600` with `run_in_background: tr
 | Command | Meaning |
 |---|---|
 | `sw verify <job> [--cmd] [--expect]` | re-run gate → `verdict.json`, exit 0 on pass |
+| `sw verify <job> --check` | compare the last passing workspace/artifact fingerprint without running the gate; exit 1 if stale |
+| `sw verify <job> --allow-test-changes` | re-run the gate and explicitly accept this run's test audit warnings, recorded in `verdict.json` |
 | `sw continue <job> "<diff>"` | resume worker session/thread, re-run gate after |
 | `sw review <job> [--bg]` | read-only codex review → `review.md` + `VERDICT` |
 | `sw plan "<goal>" [--bg]` | read-only codex plan → `plans/<ts>-plan.md` |
 
 `--bg` returns in ~0.05s and writes the result in the background; without it the command blocks the conversation.
+
+```bash
+sw run "fix date conversion, preserve tests, reply DONE" --cwd ~/code/proj \
+  --verify "pnpm test -- date" --protect-tests
+sw verify <job> --check
+```
+
+The optional test audit saves `test-baseline.json` before work and keeps that baseline across rounds.
+It recognizes some test cases, assertions and skip markers in common Python / JS / TS / Go test files.
+These heuristics cannot prove that test semantics remain as strong. Legitimate refactors may trigger warnings.
+After inspecting the diff, use `--allow-test-changes` to approve warnings for one verification; the gate and artifact checks must still pass.
+Approval neither updates the baseline nor carries over to the next verification.
+
+Verification records a SHA-256 fingerprint of file contents, permissions, symlink targets and Git HEAD when the gate finishes.
+Git workspaces respect ignore rules; other directories skip dependency and cache folders.
+Explicit `--expect` artifacts are included even if ignored. sw's own state directory is excluded.
+External content behind symlinks is not recursively fingerprinted.
+`--check` compares the receipt and saved gate/artifact rules without running tests or changing dashboard state.
+Re-run verification after changes to code, unignored new files, artifacts or HEAD.
+Legacy receipts without fingerprints require fresh verification.
+
+The worker must have settled before verification. Continuing during verification is rejected; `sw wait` includes the automatic gate.
+Each new round clears prior verification, review and result data.
 
 ## Engines & quota
 
@@ -91,9 +117,18 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 Pipeline keys (`sw config set pipeline.*`): `autoReview` (false), `reviewAgent` (codex),
 `autoContinueOnVerifyFail` (1), `autoContinueOnReviewFail` (1), `autoContinueOnStall` (0), `maxRounds` (3).
 
+The first consumer start skips history at the end of the registry. Restarts retain `agent.offset` and consume events written during downtime.
+Only complete, successfully handled events advance the cursor. Partial JSONL waits for completion; handler failures retry.
+Malformed complete lines are logged to `pipeline.jsonl` and skipped. Consumers share a file lock.
+Events from earlier rounds or canceled jobs cannot trigger another round. Settle events are published after automatic verification finishes.
+
 ## Ops
 
 `sw doctor` · `sw cancel <job>` · `sw reap` · `sw prune [--days 7] [--dry-run]`
+
+On POSIX, new workers have independent process groups. Cancellation and timeout send TERM, wait up to two seconds, then send KILL.
+A mismatched recorded PID start identity prevents signaling. Legacy jobs without process group records signal only their PID.
+Canceling a terminal job sends no signal; watcher cleanup cannot overwrite `canceled`.
 
 ## Exit codes
 

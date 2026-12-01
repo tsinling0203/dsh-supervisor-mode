@@ -28,6 +28,7 @@
 
 - **独立执行**。每个 worker 有独立进程与会话，按 `--cwd` 在指定目录工作，执行日志单独保存。
 - **可复跑验收**。通过 `--verify` 指定验收命令，worker 结束后自动执行，结果写入 `verdict.json`。
+- **验收证据与测试保护**。`sw verify JOB_ID --check` 检查验收后的代码和产物是否变化；派发时加 `--protect-tests`，可审计测试删除、断言减少与跳过标记。详见[命令参考](docs/COMMANDS.md#验收与修复)。
 - **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
 - **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
 
@@ -114,6 +115,7 @@ sw run "在当前目录创建 hello.txt，内容为 hello，只回复 DONE" \
 sw brief JOB_ID
 sw log JOB_ID -n 20
 sw verify JOB_ID
+sw verify JOB_ID --check
 ```
 
 需要修正结果时，追加具体差异，续跑完成后会再次执行已保存的验收命令。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 不依赖 LLM 的自检：语法、3.9 兼容、选档逻辑、config、dashboard、敏感信息扫描
+# 不依赖 LLM 的自检：语法、3.9 兼容、选档逻辑、CLI 回归、敏感信息扫描
 #   ./scripts/smoke.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -49,6 +49,9 @@ export SW_HOME="$TMP/workers"
 
 echo "== 敏感信息 =="
 ./scripts/check-secrets.sh >/dev/null && ok "check-secrets" || bad "check-secrets"
+
+echo "== 验收、事件恢复与进程取消（离线回归） =="
+python3 scripts/test-reliability.py && ok "reliability" || bad "reliability"
 
 echo
 [[ $fail -eq 0 ]] && echo "smoke: PASS" || echo "smoke: FAIL"

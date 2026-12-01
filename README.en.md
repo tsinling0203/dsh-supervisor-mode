@@ -28,6 +28,7 @@ See the [architecture guide](docs/architecture.en.md) for component responsibili
 
 - **Independent execution.** Each worker has its own process and session, works in the directory set by `--cwd`, and saves separate execution logs.
 - **Repeatable verification.** Set an acceptance command with `--verify`. It runs automatically after the worker finishes and writes the result to `verdict.json`.
+- **Evidence and test protection.** `sw verify JOB_ID --check` detects workspace and artifact changes since verification. Add `--protect-tests` when dispatching to audit removed tests, fewer assertions and skip markers. See [commands](docs/COMMANDS.en.md#verify--repair).
 - **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
 - **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
 
@@ -114,6 +115,7 @@ Replace `JOB_ID` below with the returned ID to check progress, read logs, or run
 sw brief JOB_ID
 sw log JOB_ID -n 20
 sw verify JOB_ID
+sw verify JOB_ID --check
 ```
 
 To correct a result, send a specific follow-up. The saved acceptance command runs again after the next round finishes.

@@ -20,17 +20,22 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import glob
+import hashlib
 import html
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,7 +50,7 @@ def now() -> str:
 
 
 def home(args) -> Path:
-    h = Path(getattr(args, "home", None) or os.environ.get("SW_HOME") or DEFAULT_HOME).expanduser()
+    h = Path(getattr(args, "home", None) or os.environ.get("SW_HOME") or DEFAULT_HOME).expanduser().resolve()
     h.mkdir(parents=True, exist_ok=True)
     (h / "jobs").mkdir(exist_ok=True)
     (h / "notices").mkdir(exist_ok=True)
@@ -67,10 +72,54 @@ def load_meta(d: Path) -> dict:
 
 
 def save_meta(d: Path, meta: dict) -> None:
-    meta["updated"] = now()
-    tmp = d / "meta.json.tmp"
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), "utf-8")
-    tmp.replace(d / "meta.json")
+    with file_lock(d / "meta.lock"):
+        path = d / "meta.json"
+        current = json.loads(path.read_text("utf-8")) if path.exists() else {}
+        if len(meta.get("rounds") or []) < len(current.get("rounds") or []):
+            return
+        if current.get("state") == "canceled" and meta.get("state") in ("running", "settled", "verified"):
+            meta.update(state="canceled", outcome="canceled", settled=current.get("settled"))
+            if meta.get("rounds"):
+                meta["rounds"][-1]["outcome"] = "canceled"
+        meta["updated"] = now()
+        write_atomic(path, json.dumps(meta, ensure_ascii=False, indent=2))
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """使用独立临时文件，避免并发写入互相抢占 .tmp 文件。"""
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@contextmanager
+def file_lock(path: Path):
+    """CLI 和守护进程共享的短期文件锁，进程退出后由系统释放。"""
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.write(b"\0")
+            stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def append_jsonl(p: Path, obj: dict) -> None:
@@ -97,7 +146,8 @@ def read_jsonl(p: Path) -> list[dict]:
 
 def registry(h: Path, event: str, meta: dict, **extra) -> None:
     row = {"ts": now(), "event": event, "job": meta.get("job"), "owner": meta.get("owner"),
-           "state": meta.get("state"), "outcome": meta.get("outcome")}
+           "state": meta.get("state"), "outcome": meta.get("outcome"),
+           "round": len(meta.get("rounds") or [])}
     row.update(extra)
     append_jsonl(h / "registry.jsonl", row)
 
@@ -314,7 +364,14 @@ def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
         "effort": getattr(a, "effort", None) or wd["effort"],
         "sandbox": getattr(a, "sandbox", None) or wd["sandbox"],
         "agent_name": wd.get("agentName"),
+        "protect_tests": bool(getattr(a, "protect_tests", False)),
     }
+    if meta["protect_tests"]:
+        baseline = {}
+        for path in workspace_paths(cwd, h):
+            if is_test_file(path.relative_to(cwd)) and path.is_file():
+                baseline[str(path.relative_to(cwd))] = test_metrics(path)
+        write_atomic(d / "test-baseline.json", json.dumps(baseline, ensure_ascii=False, indent=2))
     save_meta(d, meta)
     (d / "task.md").write_text(a.task + "\n", "utf-8")
     if a.verify:
@@ -340,7 +397,7 @@ def cmd_run(a) -> int:
     rec = round_rec(meta, n)
     rec.update(kind="run", dir=str(rd), started=now())
     save_meta(d, meta)
-    _run_once(h, d, meta, n, rd, a.task, None, mirror=not getattr(a, 'quiet', False))
+    _run_round(h, d, meta, n, rd, a.task, None, mirror=not getattr(a, 'quiet', False))
     meta = load_meta(d)
     out = summarize(d, meta)
     out["result_file"] = (meta.get("result") or {}).get("file")
@@ -364,9 +421,11 @@ def spawn_round(a, h: Path, d: Path, meta: dict, task: str, kind: str) -> None:
     env = launch_env()
     env["SW_HOME"] = str(h)
     log = (d / "supervisor.log").open("a", encoding="utf-8")
-    subprocess.Popen(args, cwd=str(d), stdout=log, stderr=log,
-                     stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-    log.close()
+    try:
+        subprocess.Popen(args, cwd=str(d), stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    finally:
+        log.close()
 
 
 def agent_of(meta: dict) -> str:
@@ -452,6 +511,8 @@ def cmd__run(a) -> int:
     d = h / "jobs" / a.job
     meta = load_meta(d)
     n = a.round
+    if n != len(meta.get("rounds") or []) or meta.get("state") != "queued":
+        return 1
     rd = d / f"r{n}"
     rd.mkdir(exist_ok=True)
     tfile = rd / "task.md"
@@ -459,14 +520,26 @@ def cmd__run(a) -> int:
     session_id = a.session_id or meta.get("session_id")
     rec = round_rec(meta, n)
     rec.update(dir=str(rd), started=now())
+    return _run_round(h, d, meta, n, rd, task, session_id)
+
+
+def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
+               session_id: str | None, mirror: bool = False) -> int:
     try:
-        return _run_once(h, d, meta, n, rd, task, session_id)
+        return _run_once(h, d, meta, n, rd, task, session_id, mirror=mirror)
     except BaseException as e:  # 兜底：绝不把 job 留在 running
+        if len(load_meta(d).get("rounds") or []) != n:
+            return 1
+        try:
+            stop_worker(meta)
+        except RuntimeError:
+            pass
+        rec = round_rec(meta, n)
         meta.update(state="settled", outcome="error", settled=now())
         meta["result"] = {"chars": 0, "preview": f"supervisor crash: {e!r}", "file": None}
         rec.update(exit=None, ended=now(), outcome="error", error=brief(repr(e), 400))
         save_meta(d, meta)
-        registry(h, "settle", meta, round=n, exit=None, outcome="error", crash=repr(e))
+        registry(h, "settle", meta, round=n, exit=None, outcome=meta.get("outcome"), crash=repr(e))
         emit_notice(h, d, meta)
         return 1
 
@@ -502,11 +575,25 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         stdin_arg = subprocess.PIPE
     # stdout 直接落文件：子进程（chromium 等）继承 fd 也不会把读循环吊死
     env_worker = agent_env(meta)        # 含 PWD 与引擎专属 env（codex 代理）
-    proc = subprocess.Popen(cmd, cwd=meta["cwd"], stdin=stdin_arg,
-                            stdout=ev_out, stderr=err, text=True,
-                            encoding="utf-8", errors="replace", env=env_worker)
-    meta.update(state="running", started=meta.get("started") or now(), pid=proc.pid)
-    save_meta(d, meta)
+    try:
+        with file_lock(d / "job.lock"):
+            current = load_meta(d)
+            if current.get("state") != "queued" or len(current.get("rounds") or []) != n:
+                err.close()
+                ev_out.close()
+                return 1
+            proc = subprocess.Popen(cmd, cwd=meta["cwd"], stdin=stdin_arg,
+                                    stdout=ev_out, stderr=err, text=True,
+                                    encoding="utf-8", errors="replace", env=env_worker,
+                                    start_new_session=os.name != "nt")
+            meta.update(state="running", started=meta.get("started") or now(), pid=proc.pid,
+                        pgid=proc.pid if os.name != "nt" else None,
+                        process_started=process_started(proc.pid))
+            save_meta(d, meta)
+    except BaseException:
+        err.close()
+        ev_out.close()
+        raise
     registry(h, "start", meta, round=n, pid=proc.pid, session=session_id)
 
     if stdin_arg is subprocess.PIPE:
@@ -519,7 +606,7 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
     final_text = ""
     turn_error = None
     timed_out = False
-    deadline = time.time() + meta["timeout"] if meta.get("timeout") else None
+    deadline = time.monotonic() + meta["timeout"] if meta.get("timeout") else None
 
     def emit(line: str) -> None:
         _mirror(line)
@@ -697,13 +784,10 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             if objs:
                 drain(objs)
             break
-        if deadline and time.time() > deadline:
+        if deadline and time.monotonic() > deadline:
             timed_out = True
             deadline = None
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except Exception:
-                pass
+            stop_worker(meta, proc)
         time.sleep(0.4)
 
     try:
@@ -731,15 +815,22 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
     meta["settled"] = now()
     meta["result"] = {"chars": len(final_text), "preview": brief(final_text, 1200),
                       "file": str(rd / "result.md")}
-    save_meta(d, meta)
-    registry(h, "settle", meta, round=n, exit=code, outcome=outcome, pid=proc.pid)
-
-    if meta.get("verify_cmd") and not meta.get("verdict"):
+    with file_lock(d / "job.lock"):
+        current = load_meta(d)
+        if len(current.get("rounds") or []) > n:
+            return 0
+        if current.get("state") != "canceled" and meta.get("verify_cmd") and not meta.get("verdict"):
+            meta["verification_pid"] = os.getpid()
+        save_meta(d, meta)
+    if meta.get("state") != "canceled" and meta.get("verify_cmd") and not meta.get("verdict"):
         try:
             run_verify(h, d, meta, cmd=meta["verify_cmd"], expect=meta.get("expect") or [])
         except Exception as e:
+            meta["verdict"] = {"verdict": "fail", "error": repr(e)}
+            save_meta(d, meta)
             registry(h, "verify", meta, verdict="error", error=repr(e))
 
+    registry(h, "settle", meta, round=n, exit=code, outcome=meta.get("outcome"), pid=proc.pid)
     emit_notice(h, d, meta)
     return 0
 
@@ -752,8 +843,176 @@ def snapshot(cwd: str, patterns: list[str]) -> list[dict]:
     return res
 
 
+WORKSPACE_IGNORES = {".git", ".hg", ".svn", "node_modules", ".venv", "venv",
+                     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
+    if h != cwd:
+        return cwd in h.parents and (path == h or h in path.parents)
+    if path == cwd or cwd not in path.parents:
+        return False
+    relative = path.relative_to(cwd)
+    return relative.parts[0] in {"jobs", "notices", "plans"} or (
+        len(relative.parts) == 1 and (
+            path.name in {"config.json", "registry.jsonl", "pipeline.jsonl", "fallback.log", "dashboard.html"}
+            or path.name.startswith(("agent.", "patrol.", "serve."))))
+
+
+def workspace_paths(cwd: Path, h: Path) -> list[Path]:
+    """Git 中遵循 ignore，普通目录跳过依赖与缓存；始终排除 sw 自身的状态目录。"""
+    result = None
+    if shutil.which("git"):
+        result = subprocess.run(["git", "ls-files", "--cached", "--others",
+                                 "--exclude-standard", "-z", "--", "."], cwd=str(cwd),
+                                capture_output=True, timeout=30)
+    if result is not None and result.returncode == 0:
+        paths = [cwd / os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+    else:
+        paths = []
+        for root, dirs, files in os.walk(str(cwd)):
+            dirs[:] = [name for name in dirs if name not in WORKSPACE_IGNORES
+                       and not is_worker_state(Path(root, name), cwd, h)]
+            paths.extend(Path(root, name) for name in files)
+            paths.extend(Path(root, name) for name in dirs if Path(root, name).is_symlink())
+    return sorted({path for path in paths if not is_worker_state(path, cwd, h)
+                   and not (set(path.relative_to(cwd).parts) & WORKSPACE_IGNORES)})
+
+
+def file_digest(path: Path) -> str:
+    if path.is_symlink():
+        return "symlink:" + os.readlink(str(path))
+    if not path.exists():
+        return "missing"
+    if path.is_dir():
+        return "directory"
+    digest = hashlib.sha256()
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"unsupported workspace file type: {path}")
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError(f"file changed while hashing: {path}")
+    return f"{stat.S_IMODE(after.st_mode):o}:" + digest.hexdigest()
+
+
+def workspace_evidence(cwd: str, h: Path, expect: list[str]) -> dict:
+    root = Path(cwd).resolve()
+    paths = set(workspace_paths(root, h.resolve()))
+    for pattern in expect:
+        for name in glob.glob(os.path.join(cwd, pattern), recursive=True):
+            path = Path(name).absolute()
+            paths.add(path)
+            if path.is_dir() and not path.is_symlink():
+                paths.update(path.rglob("*"))
+    entries = [(str(path.relative_to(root)) if root in path.parents else str(path),
+                file_digest(path)) for path in sorted(paths)
+               if not is_worker_state(path, root, h.resolve())]
+    head = None
+    if shutil.which("git"):
+        result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd,
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            head = result.stdout.strip()
+    payload = json.dumps({"head": head, "entries": entries}, sort_keys=True).encode("utf-8")
+    return {"sha256": hashlib.sha256(payload).hexdigest(), "files": len(entries), "head": head}
+
+
+def is_test_file(path: Path) -> bool:
+    return path.suffix in {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs"} and (
+        bool(set(path.parts) & {"test", "tests", "__tests__"}) or
+        bool(re.search(r"(^test_|^selftest|[._](test|spec)[._]|_test\.go$|^conftest\.py$)", path.name)))
+
+
+def test_metrics(path: Path) -> dict:
+    if path.is_symlink():
+        return {"sha256": file_digest(path), "names": [], "assertions": 0, "skips": 0}
+    text = path.read_text("utf-8", errors="replace")
+    lines = "\n".join(line for line in text.splitlines()
+                      if not line.lstrip().startswith(("#", "//")))
+    names = re.findall(r"\b(?:it|test|describe)(?:\.(?:skip|only|todo))?\s*\(\s*['\"`]([^'\"`]+)", lines)
+    names += re.findall(r"\bfunc\s+(Test\w+)\s*\(", lines)
+    assertions = len(re.findall(r"\b(?:assert(?:\.\w+)?|expect|[A-Za-z_]\w*\.assert\w+|pytest\.raises|t\.(?:Fatalf?|Errorf?))\s*\(", lines))
+    if path.suffix == ".py":
+        try:
+            tree = ast.parse(text)
+            names = [node.name for node in ast.walk(tree)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and node.name.startswith("test_")]
+            assertions += sum(isinstance(node, ast.Assert) for node in ast.walk(tree))
+        except SyntaxError:
+            return {"sha256": file_digest(path), "error": "invalid Python syntax"}
+    skips = len(re.findall(r"pytest\.(?:mark\.)?(?:skip|skipif|xfail)\b|unittest\.skip\w*\b|\.(?:skip|only|todo)\s*\(|\b(?:xit|xdescribe|xtest|fit|fdescribe)\s*\(|\bt\.Skip\w*\s*\(", lines))
+    return {"sha256": file_digest(path), "names": sorted(set(names)),
+            "assertions": assertions, "skips": skips}
+
+
+def audit_tests(h: Path, d: Path, meta: dict) -> dict:
+    baseline = load_json(d / "test-baseline.json")
+    if not isinstance(baseline, dict):
+        return {"warnings": ["test baseline is missing"], "changed": []}
+    root = Path(meta["cwd"]).resolve()
+    paths = {str(path.relative_to(root)) for path in workspace_paths(root, h.resolve())
+             if is_test_file(path.relative_to(root)) and path.is_file()}
+    changed, warnings = [], []
+    for name in sorted(set(baseline) | paths):
+        old = baseline.get(name)
+        path = root / name
+        if not path.is_file():
+            changed.append(name)
+            warnings.append(f"{name}: test file removed")
+            continue
+        current = test_metrics(path)
+        if old and old.get("sha256") == current.get("sha256"):
+            continue
+        changed.append(name)
+        if current.get("error") or (old and old.get("error")):
+            warnings.append(f"{name}: test syntax could not be compared")
+        elif current.get("sha256", "").startswith("symlink:") or (
+                old and old.get("sha256", "").startswith("symlink:")):
+            warnings.append(f"{name}: test symlink changed")
+        else:
+            old = old or {"names": [], "assertions": 0, "skips": 0}
+            missing = sorted(set(old["names"]) - set(current["names"]))
+            if missing:
+                warnings.append(f"{name}: test cases removed: {', '.join(missing)}")
+            if current["assertions"] < old["assertions"]:
+                warnings.append(f"{name}: assertion count decreased")
+            if current["skips"] > old["skips"]:
+                warnings.append(f"{name}: skip/only/todo markers added")
+    return {"warnings": warnings, "changed": changed}
+
+
 def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
-               timeout: int = 1800) -> dict:
+               timeout: int = 1800, allow_test_changes: bool = False) -> dict:
+    # gate 与下一轮 worker 不能同时修改同一个工作目录。锁不阻塞 cancel。
+    with file_lock(d / "verify.lock"):
+        with file_lock(d / "job.lock"):
+            current = load_meta(d)
+            if len(current.get("rounds") or []) != len(meta.get("rounds") or []):
+                raise ValueError("worker round changed before verification")
+            if current.get("state") in ("queued", "running", "canceled"):
+                raise ValueError("verification requires a settled worker")
+            meta.clear()
+            meta.update(current)
+            meta["verification_pid"] = os.getpid()
+            save_meta(d, meta)
+        try:
+            return _verify_once(h, d, meta, cmd, expect, timeout, allow_test_changes)
+        finally:
+            with file_lock(d / "job.lock"):
+                current = load_meta(d)
+                if current.get("verification_pid") == os.getpid():
+                    current.pop("verification_pid", None)
+                    save_meta(d, current)
+                meta.pop("verification_pid", None)
+
+
+def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
+                 timeout: int, allow_test_changes: bool) -> dict:
     started = now()
     try:
         p = subprocess.run(cmd, shell=True, cwd=meta["cwd"], text=True,
@@ -763,7 +1022,14 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         code, out, err = 124, (e.stdout or "") if isinstance(e.stdout, str) else "", "verify timeout"
     arts = snapshot(meta["cwd"], expect) if expect else []
     arts_ok = all(x["count"] > 0 for x in arts)
-    verdict = "pass" if code == 0 and arts_ok else "fail"
+    audit = audit_tests(h, d, meta) if meta.get("protect_tests") else None
+    evidence, evidence_error = None, None
+    try:
+        evidence = workspace_evidence(meta["cwd"], h, expect)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        evidence_error = str(error)
+    tests_ok = not audit or not audit["warnings"] or allow_test_changes
+    verdict = "pass" if code == 0 and arts_ok and tests_ok and evidence else "fail"
     v = {
         "verdict": verdict,
         "cmd": cmd,
@@ -774,13 +1040,23 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         "stderr_tail": (err or "")[-2000:],
         "artifacts": arts,
         "expect_ok": arts_ok,
+        "expect": expect,
+        "workspace": evidence,
+        "evidence_error": evidence_error,
+        "test_audit": audit,
+        "test_changes_approved": bool(allow_test_changes and audit and audit["warnings"]),
     }
-    (d / "verdict.json").write_text(json.dumps(v, ensure_ascii=False, indent=2), "utf-8")
+    write_atomic(d / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
     meta["verify_cmd"] = cmd          # --cmd 覆盖后，后续续跑沿用新 gate
+    meta["expect"] = expect
     meta["verdict"] = {"verdict": verdict, "exit": code, "cmd": cmd,
-                       "expect_ok": arts_ok, "file": str(d / "verdict.json")}
-    if verdict == "pass" and meta.get("outcome") == "ok":
-        meta["state"] = "verified"
+                       "expect_ok": arts_ok, "file": str(d / "verdict.json"),
+                       "workspace": evidence, "test_audit": audit}
+    current = load_meta(d)
+    if current.get("state") == "canceled":
+        meta.update(state="canceled", outcome="canceled", settled=current.get("settled"))
+    elif meta.get("state") not in ("running", "queued"):
+        meta["state"] = "verified" if verdict == "pass" and meta.get("outcome") == "ok" else "settled"
     save_meta(d, meta)
     registry(h, "verify", meta, verdict=verdict, exit=code)
     return v
@@ -790,11 +1066,34 @@ def cmd_verify(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
     meta = load_meta(d)
+    if getattr(a, "check", False):
+        if a.cmd or a.expect:
+            die("--check uses the saved command and artifact patterns; rerun verify to change them")
+        saved = load_json(d / "verdict.json") or {}
+        receipt = saved.get("workspace")
+        error = None
+        try:
+            current = workspace_evidence(meta["cwd"], h, saved.get("expect") or [])
+            meta = load_meta(d)
+            valid = bool(receipt and receipt == current and saved.get("verdict") == "pass"
+                         and saved.get("cmd") == meta.get("verify_cmd")
+                         and saved.get("expect", []) == meta.get("expect", [])
+                         and (meta.get("verdict") or {}).get("verdict") == "pass"
+                         and meta.get("state") == "verified"
+                         and not job_alive(meta.get("verification_pid")))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            valid, error = False, str(exc)
+        print(json.dumps({"job": a.job, "verdict": "pass" if valid else "stale",
+                          "evidence_current": valid, "error": error}, ensure_ascii=False))
+        return 0 if valid else 1
     cmd = a.cmd or meta.get("verify_cmd")
     if not cmd:
         die("no verify command: pass --cmd or dispatch with --verify")
+    if meta.get("state") in ("queued", "running", "canceled"):
+        die("verification requires a settled worker")
     expect = a.expect or meta.get("expect") or []
-    v = run_verify(h, d, meta, cmd=cmd, expect=expect)
+    v = run_verify(h, d, meta, cmd=cmd, expect=expect,
+                   allow_test_changes=getattr(a, "allow_test_changes", False))
     print(json.dumps({"job": a.job, **{k: v[k] for k in ("verdict", "exit", "expect_ok")},
                       "file": str(d / "verdict.json")}, ensure_ascii=False))
     return 0 if v["verdict"] == "pass" else 1
@@ -896,24 +1195,43 @@ def cmd_notify(a) -> int:
 def cmd_continue(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
-    meta = load_meta(d)
-    sid = a.session_id or meta.get("session_id")
-    if not sid:
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        expected_round = getattr(a, "pipeline_round", None)
+        if expected_round is not None and (
+                expected_round != len(meta.get("rounds") or [])
+                or meta.get("state") in ("queued", "running", "canceled")
+                or job_alive(meta.get("verification_pid"))):
+            return 1
+        if meta.get("state") in ("queued", "running"):
+            die("worker is already queued or running; wait or cancel before continuing")
+        if job_alive(meta.get("verification_pid")):
+            die("verification is still running; wait before continuing")
+        sid = a.session_id or meta.get("session_id")
+        if getattr(a, "pipeline_reason", None):
+            pipeline = _pipeline_state(meta)
+            pipeline["continued"] = int(pipeline.get("continued") or 0) + 1
+            pipeline["history"].append({"ts": now(), "action": "continue",
+                                        "reason": a.pipeline_reason, "n": pipeline["continued"]})
         meta["task"] = a.message
+        meta["state"] = "queued"
+        meta["outcome"] = None
         meta["verdict"] = None
+        meta["review"] = None
+        meta["result"] = None
+        meta.update(pid=None, pgid=None, process_started=None, started=None, settled=None)
+        meta.pop("verification_pid", None)
         save_meta(d, meta)
-        print(json.dumps({"job": a.job, "note": "no worker session yet; queued fresh round",
-                          "task": brief(a.message, 120)}, ensure_ascii=False))
-        spawn_round(a, h, d, meta, task=a.message, kind="continue")
-        registry(h, "continue", meta, session=None, mode="fresh")
-        return 0
-    meta["state"] = "running"
-    meta["outcome"] = None
-    meta["verdict"] = None          # 上一轮验收结论作废，settled 后重跑 gate
-    save_meta(d, meta)
-    spawn_round(a, h, d, meta, task=a.message, kind="continue")
-    registry(h, "continue", meta, session=sid, mode="resume")
-    print(json.dumps({"job": a.job, "session_id": sid, "state": "running",
+        try:
+            spawn_round(a, h, d, meta, task=a.message, kind="continue")
+        except OSError as error:
+            meta.update(state="settled", outcome="error")
+            save_meta(d, meta)
+            registry(h, "settle", meta, outcome="error", error=str(error))
+            raise
+        registry(h, "continue", meta, session=sid, mode="resume" if sid else "fresh")
+    print(json.dumps({"job": a.job, "session_id": sid, "state": "queued",
+                      "mode": "resume" if sid else "fresh",
                       "follow": f"sw wait {a.job}"}, ensure_ascii=False))
     return 0
 
@@ -991,7 +1309,7 @@ def cmd_log(a) -> int:
                     print(fmt_event(line), flush=True)
                 pos = len(txt)
             m = load_meta(d)
-            if m.get("state") in ("settled", "verified", "canceled"):
+            if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid")):
                 print(f"-- settled: outcome={m.get('outcome')} verdict={(m.get('verdict') or {}).get('verdict')}")
                 return 0
             if deadline and time.time() > deadline:
@@ -1045,7 +1363,7 @@ def cmd_wait(a) -> int:
     while pending:
         for j in list(pending):
             meta = load_meta(job_dir(h, j))
-            if meta.get("state") in ("settled", "verified", "canceled"):
+            if meta.get("state") in ("settled", "verified", "canceled") and not job_alive(meta.get("verification_pid")):
                 done[j] = summarize(h / "jobs" / j, meta)
                 pending.remove(j)
         if not pending:
@@ -1135,22 +1453,80 @@ def cmd_brief(a) -> int:
     return 0
 
 
+def process_started(pid) -> str | None:
+    """记录 PID 的启动标识，用于识别已被系统复用的 PID。"""
+    if not pid or os.name == "nt":
+        return None
+    try:
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                                capture_output=True, text=True, timeout=5,
+                                env={**os.environ, "LC_ALL": "C"})
+        return result.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def check_worker_identity(meta: dict) -> None:
+    pid = meta.get("pid")
+    if pid == os.getpid():
+        raise RuntimeError("worker PID points to the supervisor itself; refusing to signal it")
+    if job_alive(pid) and meta.get("process_started"):
+        if process_started(pid) != meta["process_started"]:
+            raise RuntimeError("worker PID identity changed or could not be verified; refusing to signal it")
+
+
+def stop_worker(meta: dict, proc=None) -> None:
+    pid = meta.get("pid")
+    if not pid:
+        return
+    check_worker_identity(meta)
+    group = os.name != "nt" and meta.get("pgid") == pid and pid != os.getpgrp()
+
+    def signal_process(sig):
+        try:
+            if group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+
+    if not signal_process(signal.SIGTERM):
+        return
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if proc is not None:
+            proc.poll()
+        try:
+            if group:
+                os.killpg(pid, 0)
+            elif not job_alive(pid):
+                return
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    signal_process(getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
 def cmd_cancel(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
-    meta = load_meta(d)
-    pid = meta.get("pid")
-    if pid:
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        if meta.get("state") not in ("queued", "running"):
+            print(json.dumps({"job": a.job, "state": meta.get("state"),
+                              "note": "worker is already terminal"}, ensure_ascii=False))
+            return 0
         try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-    meta.update(state="canceled", outcome="canceled", settled=now())
-    save_meta(d, meta)
-    registry(h, "cancel", meta)
+            check_worker_identity(meta)
+        except RuntimeError as error:
+            die(str(error))
+        meta.update(state="canceled", outcome="canceled", settled=now())
+        save_meta(d, meta)
+        stop_worker(meta)
+        registry(h, "cancel", meta)
+        emit_notice(h, d, meta)
     print(json.dumps({"job": a.job, "state": "canceled"}, ensure_ascii=False))
     return 0
 
@@ -1964,7 +2340,6 @@ def ensure_agent(h: Path) -> bool:
                 return False
         except Exception:
             pass
-    agent_init_offset(h) if False else None
     env = launch_env()
     env["SW_HOME"] = str(h)
     log = (h / "agent.log").open("a", encoding="utf-8")
@@ -2302,7 +2677,9 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     if not (d / "meta.json").exists():
         return False
     m = load_meta(d)
-    st = _pipeline_state(m)
+    if m.get("state") in ("queued", "running", "canceled"):
+        registry(h, "pipeline_skip", m, reason=f"{reason}: worker is active or canceled")
+        return False
     rounds = len(m.get("rounds") or [])
     cfg = pipeline_config(h)
     if rounds >= int(cfg.get("maxRounds") or 3):
@@ -2315,12 +2692,10 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     a.job = job
     a.message = message
     a.session_id = None
-    st["continued"] = int(st.get("continued") or 0) + 1
-    st["history"].append({"ts": now(), "action": "continue", "reason": reason,
-                          "n": st["continued"]})
-    m["verdict"] = None
-    save_meta(d, m)
-    cmd_continue(a)
+    a.pipeline_reason = reason
+    a.pipeline_round = rounds
+    if cmd_continue(a) != 0:
+        return False
     registry(h, "pipeline_continue", load_meta(d), reason=reason, round=rounds + 1)
     return True
 
@@ -2372,6 +2747,10 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
     if not (d / "meta.json").exists():
         return
     m = load_meta(d)
+    if ev.get("round") is not None and ev["round"] != len(m.get("rounds") or []):
+        return
+    if m.get("state") == "canceled":
+        return
     st = _pipeline_state(m)
     verdict = (m.get("verdict") or {}).get("verdict")
 
@@ -2396,6 +2775,17 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
             emit_notice(h, d, m)
         return
 
+    if kind == "review":
+        review = m.get("review") or {}
+        if review.get("verdict") == "fail" and \
+                int(st.get("continued") or 0) < int(cfg.get("autoContinueOnReviewFail") or 0):
+            path = d / "review.md"
+            detail = path.read_text("utf-8", errors="replace")[-4000:] if path.exists() else ""
+            _continue_job(h, job, f"审查未通过，请逐条修正并重新验收。\n{detail}", "review_fail")
+        else:
+            emit_notice(h, d, m)
+        return
+
     if kind == "settle":
         # 额度类失败：自动换 qwen 额度重派，不打扰用户
         if m.get("outcome") in ("failed", "error") and agent_of(m) == "codex" and _is_quota_error(m):
@@ -2412,7 +2802,7 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
             return
 
         # gate 通过 → 自动审查（幂等：已有 review 就跳过）
-        if cfg.get("autoReview") and not m.get("review"):
+        if cfg.get("autoReview") and verdict == "pass" and not m.get("review"):
             agent = cfg.get("reviewAgent") or "codex"
             registry(h, "pipeline_review_start", m, agent=agent)
             class R:
@@ -2448,50 +2838,57 @@ def load_json(p: Path):
 
 
 def agent_init_offset(h: Path) -> int:
-    """首次启动把 offset 定位到 registry 末尾：只处理今后的事件，绝不回放历史。"""
+    """首次启动定位末尾；重启保留已提交的消费位置。"""
+    with file_lock(h / "agent.lock"):
+        return _agent_offset(h)
+
+
+def _agent_offset(h: Path) -> int:
     f = h / "agent.offset"
+    if f.exists():
+        return int(f.read_text().strip())
     reg = h / "registry.jsonl"
     size = reg.stat().st_size if reg.exists() else 0
-    f.write_text(str(size), "utf-8")
+    write_atomic(f, str(size))
     return size
 
 
 def agent_tick(h: Path, interval: float = 1.0) -> int:
-    """增量读 registry.jsonl，逐条交给 handle_event。"""
-    off_file = h / "agent.offset"
-    reg = h / "registry.jsonl"
-    off = 0
-    if off_file.exists():
-        try:
-            off = int(off_file.read_text().strip() or 0)
-        except Exception:
+    """只提交完整且成功处理的行，半条事件留到下次；文件锁防止双消费者。"""
+    with file_lock(h / "agent.lock"):
+        off_file = h / "agent.offset"
+        reg = h / "registry.jsonl"
+        off = _agent_offset(h)
+        if not reg.exists():
+            return 0
+        if off > reg.stat().st_size:
             off = 0
-    n = 0
-    if reg.exists():
-        size = reg.stat().st_size
-        if off > size:      # 被裁剪或重建
-            off = 0
-        with reg.open("rb") as f:
-            f.seek(off)
-            data = f.read()
-        if data:
-            cfg = pipeline_config(h)
-            for line in data.split(b"\n"):
-                line = line.strip()
-                if not line.startswith(b"{"):
-                    continue
+        cfg = pipeline_config(h)
+        count = 0
+        with reg.open("rb") as stream:
+            stream.seek(off)
+            for _ in range(1000):
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    break
                 try:
-                    ev = json.loads(line.decode("utf-8", "replace"))
-                except Exception:
-                    continue
-                try:
-                    handle_event(h, ev, cfg)
-                except Exception as e:
-                    append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": repr(e),
-                                                        "job": ev.get("job")})
-                n += 1
-            off_file.write_text(str(off + len(data)), "utf-8")
-    return n
+                    ev = json.loads(line)
+                    if not isinstance(ev, dict):
+                        raise ValueError("event must be an object")
+                except (ValueError, UnicodeError) as error:
+                    append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": str(error),
+                                                        "offset": off, "kind": "invalid_event"})
+                else:
+                    try:
+                        handle_event(h, ev, cfg)
+                    except Exception as error:
+                        append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": repr(error),
+                                                            "job": ev.get("job"), "offset": off})
+                        break
+                    count += 1
+                off = stream.tell()
+                write_atomic(off_file, str(off))
+        return count
 
 
 def cmd_agent(a) -> int:
@@ -2667,6 +3064,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--patch", default=None, help="worker 配置 overlay（默认 config.json/worker-dsf-high.yml）")
     sp.add_argument("--verify", default=None, help="验收命令（settled 后自动复跑）")
     sp.add_argument("--expect", action="append", default=None, help="验收产物 glob，可重复")
+    sp.add_argument("--protect-tests", action="store_true", help="保存开工测试基线，验收时审计删除、断言减少与跳过标记")
     sp.add_argument("--timeout", type=int, default=0, help="worker 超时秒数（0=不限）")
 
     sp = add("run", cmd_run, "前台跑 worker（放进 dsh 后台 job：面板可见 + 完成自动通知 + job_output 取结果）")
@@ -2686,6 +3084,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--patch", default=None)
     sp.add_argument("--verify", default=None)
     sp.add_argument("--expect", action="append", default=None)
+    sp.add_argument("--protect-tests", action="store_true", help="保存开工测试基线并审计测试改弱")
     sp.add_argument("--timeout", type=int, default=0)
     sp.add_argument("--quiet", action="store_true", help="不把 worker 的实时动静打到 stdout")
 
@@ -2735,6 +3134,9 @@ def main(argv: list[str]) -> int:
     sp.add_argument("job")
     sp.add_argument("--cmd", default=None)
     sp.add_argument("--expect", action="append", default=None)
+    verify_mode = sp.add_mutually_exclusive_group()
+    verify_mode.add_argument("--check", action="store_true", help="只检查已通过验收的代码和产物指纹是否仍有效，不执行 gate")
+    verify_mode.add_argument("--allow-test-changes", action="store_true", help="本次验收认可测试审计告警，并在证据中记录")
 
     sp = add("dashboard", cmd_dashboard, "生成 HTML 看板（浏览器/dsh 侧栏直接看所有 worker）")
     sp.add_argument("--out", default=None, help="输出路径，默认 $SW_HOME/dashboard.html")

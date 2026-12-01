@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — 2026-12-01
+
+- 参考 dsh-task-suite 的验收审计思路，新增可选 `--protect-tests` 测试结构基线与 `--allow-test-changes` 单次人工认可记录。
+- 验收凭据增加工作目录 / 产物 SHA-256 指纹；`sw verify --check` 检查凭据是否仍对应当前文件，不执行 gate。
+- 参考 harness-supervisor 的事件与进程生命周期处理，事件游标重启恢复、完整行提交、异常重试、消费者互斥和轮次守卫。
+- worker 独立进程组、PID 启动标识、TERM / KILL 超时清理；保留取消终态，防止重复续跑和旧验收 / 审查结论被沿用。
+- 自动 gate 完成后再发布 settle；新增离线 CLI / 进程回归测试并接入 smoke。
+
 ## 1.0.7 — 2026-11-30
 
 - README（中/英）新增「与同类项目的区别」：对比 awesome-dsh-plugin 里最接近的 6 个项目，

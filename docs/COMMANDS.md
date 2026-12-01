@@ -27,6 +27,7 @@ sw run "在 src/utils/date.ts 里改用 IANA 时区，跑通 tests，只回复 D
 | `--cwd <dir>` | worker 的工作目录（默认当前目录） |
 | `--verify "<cmd>"` | 验收 gate（可复跑命令）；settled 后自动执行 |
 | `--expect <glob>` | 产物 glob，可重复；与 gate 共同决定 `verdict` |
+| `--protect-tests` | 开工前保存测试结构基线；验收时检查测试删除、断言减少、新增 skip/only/todo |
 | `--timeout <sec>` | worker 超时（0 = 不限） |
 | `--agent dsh\|codex\|claude\|opencode` | 执行引擎，默认 dsh |
 | `--provider deepseek\|qwen\|opencode\|codex` | 用哪条额度（自动生成 overlay） |
@@ -73,11 +74,34 @@ sw wait <job> --timeout 3600
 | 命令 | 说明 |
 |---|---|
 | `sw verify <job> [--cmd "<gate>"] [--expect <glob>]` | 复跑 gate，写 `verdict.json`；pass → exit 0 |
+| `sw verify <job> --check` | 不执行 gate，只检查上次通过验收时记录的工作目录与产物指纹；失效 → exit 1 |
+| `sw verify <job> --allow-test-changes` | 复跑 gate，并明确认可本次测试审计告警；认可记录写入 `verdict.json` |
 | `sw continue <job> "<差异>"` | 用 worker 自己的 session/thread 续跑；settled 后自动重跑 gate |
 | `sw review <job> [--agent codex\|claude\|dsh] [--bg]` | 只读审查 → `jobs/<job>/review.md` + `VERDICT: PASS/FAIL` |
 | `sw plan "<目标>" [--cwd] [--agent] [--bg] [--out]` | 只读规划 → `plans/<ts>-plan.md` |
 
 **`review` / `plan` 一定要加 `--bg`**：它们跑 30s–3min，前台跑会把对话锁住。
+
+```bash
+sw run "修复日期转换，保留测试，只回复 DONE" --cwd ~/code/proj \
+  --verify "pnpm test -- date" --protect-tests
+sw verify <job> --check
+```
+
+`--protect-tests` 是可选的测试结构审计，基线保存为 `test-baseline.json`，各轮续跑都使用开工基线。
+它识别 Python / JS / TS / Go 等常见测试文件中的部分用例、断言和跳过标记，属于启发式检查，不能证明测试语义没有变弱。
+合法重构也可能触发告警；检查具体差异后，可用 `--allow-test-changes` 认可本次告警，gate 和产物检查仍须通过。
+该认可不会修改基线，也不会自动沿用到下次验收。
+
+每次验收结束后会记录文件内容、权限、符号链接目标及 Git HEAD 的 SHA-256 指纹。
+Git 工作目录遵循 ignore，普通目录跳过依赖与缓存；显式 `--expect` 的产物即使被 ignore 也会纳入。
+sw 自身状态目录排除在外。链接指向的外部内容不会递归记录。
+`--check` 对照这些记录和已保存的 gate / 产物规则，不执行测试，也不更新看板状态。
+代码、未忽略的新文件、产物或 HEAD 改变后，应重新运行 `sw verify`。
+旧版本没有指纹的验收记录需要重新验收一次。
+
+验收要求 worker 已结束；验收运行期间禁止续跑，`sw wait` 会等待自动 gate 完成。
+续跑会清空上一轮验收、审查和结果，避免沿用旧结论。
 
 ---
 
@@ -140,6 +164,10 @@ pipeline 规则（`sw config set pipeline.*`）：
 | `autoContinueOnStall` | `0` | 卡住自动续跑次数 |
 | `maxRounds` | `3` | 单 job 最大轮次 |
 
+事件消费者首次启动定位到 registry 末尾，跳过历史；重启沿用 `agent.offset`，处理停机期间的新事件。
+只在完整事件处理成功后提交游标；半条 JSONL 等下次补齐，处理异常会重试，完整的坏行会记录到 `pipeline.jsonl` 后跳过。
+消费者共享文件锁，过期轮次和已取消任务不会触发续跑。自动 gate 完成后才发布 settle 事件。
+
 ---
 
 ## 运维
@@ -150,6 +178,10 @@ pipeline 规则（`sw config set pipeline.*`）：
 | `sw cancel <job>` | 终止 worker 进程组 |
 | `sw reap` | 收尾「进程已死但状态还是 running」的 job |
 | `sw prune [--days 7] [--dry-run]` | 清理 canceled / 超龄 job |
+
+POSIX 上新 worker 使用独立进程组，取消和超时先发 TERM，等待最多 2 秒后发 KILL。
+记录的 PID 启动标识不匹配时拒绝发送信号。旧任务缺少独立进程组记录时仅终止其 PID，避免误杀主会话。
+已结束的任务重复取消不会再发送信号；执行器收尾也不能覆盖 `canceled` 状态。
 
 ---
 
