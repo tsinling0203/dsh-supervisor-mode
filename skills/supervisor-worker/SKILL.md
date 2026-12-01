@@ -18,12 +18,12 @@ whenToUse: 任务超过单轮上下文、需要并行多路、需要独立 works
       +-- sw verify（复跑测试/查产物）--fail--> sw continue --session-id--> 同一 Worker 续跑
 ```
 
-## 引擎分工（规划/审查用 codex，执行按难度选）
+## 引擎分工（默认 dsh，其他引擎显式选择）
 
 | 环节 | 命令 | 默认引擎 |
 |---|---|---|
-| 规划 | `sw plan "<目标>" --cwd <项目>` | **codex**（gpt-6.1-sol / high，只读，带 `文件:行` 证据，60–120s） |
-| 审查 | `sw review <job>` | **codex**（只读，输出 `VERDICT: PASS/FAIL` + 阻断清单，约 30s） |
+| 规划 | `sw plan "<目标>" --cwd <项目> --bg` | **dsh**（只读；显式 `--agent codex` 可切换） |
+| 审查 | `sw review <job> --bg` | **dsh**（只读，输出 `VERDICT: PASS/FAIL`；其他引擎显式指定） |
 | 执行（默认） | `sw run "<任务>"` | **dsh**（改代码→lean / 要联网→fast），不自动升级引擎 |
 | 执行（显式要更强） | `sw run "<任务>" --agent codex` | codex，gpt-6.1-sol + effort high（走 `~/.codex/.env` 代理） |
 | 执行（快/省） | `sw run "<任务>" --patch ~/.dsh/workers/worker-fast.yml` | dsh + deepseek-chat（1.7s/步） |
@@ -49,7 +49,7 @@ sw config unset worker.agent            # 回到 dsh
 sw config show
 ```
 
-- **`sw plan` / `sw review` 一律加 `--bg`**：它们跑 codex（30s–3min），`--bg` 会 0.05s 返回、后台写 `plans/*.md` / `jobs/<job>/review.md`；不加 `--bg` 就是前台阻塞，界面会卡住。
+- **`sw plan` / `sw review` 一律加 `--bg`**：长任务在后台写 `plans/*.md` / `jobs/<job>/review.md`；默认 dsh，需要 codex 时显式指定 `--agent codex`。
 - codex 单轮输入 token 很大（约 20–60k），**别用它做琐碎小活**；它值钱的地方是判断力：方案、边界、审查。
 - 续跑凭据：codex 用 `thread_id`（`codex exec resume`），dsh 用 session id，`sw continue` 自动区分。
 - `sw review` 的结论落在 `jobs/<job>/review.md`，与 `verdict.json`（可复跑 gate）互补：**gate 管"跑得过"，review 管"对不对"**。
@@ -170,7 +170,29 @@ $SW_HOME (默认 ~/.dsh/workers)
 └── notices/<owner>.jsonl        # 完工通知队列（含 followup/inject 两种模板）
 ```
 
-## 与 `supervised-workers` 的关系
+## 可选的基线、范围与可靠请求
+
+对代码任务，可在正常 `sw run` 命令中加入以下参数，仍放进 DSH 后台 job：
+
+```bash
+sw run "<任务书>" --cwd <项目> --verify "<同一条测试命令>" \
+  --baseline --snapshot --protect-tests --exclusive --request-id <本次唯一请求ID>
+```
+
+- `--baseline` 会先在实际 cwd 运行一次 gate，再捕获开工文件；派发成本包含这次测试，命令自身的副作用也会发生。
+- 已有失败默认仍不通过。确认属于既有测试问题后，才显式采用 `--allow-preexisting`；未知格式和新失败不能放行。
+- 已知允许修改的路径时，用重复 `--scope "<相对路径glob>"` 约束变更。Git ignore、依赖和缓存不在范围审计中。
+- `--strict-tests` 可拒绝 shell 复合命令及常见缩小范围参数；测试改弱审计为启发式规则，合法重构先看差异再明确认可告警。
+- `--exclusive` 只协调同 SW_HOME / cwd 且也加该选项的任务；不阻止用户或其他程序编辑。
+- 请求重试沿用相同 `--request-id` 和原参数；exit 3 表示不确定，查原 job，不换 ID 盲目重派。
+- `sw events <job> --cursor <上一页cursor>` 增量读生命周期；完整原始 worker 输出仍用 `sw log`。
+- `sw diff <job>` 查看交付变更。`sw restore <job>` 仅预览；请求者明确要求恢复时才用 `--apply`，先备份并拒绝覆盖后续改动。
+- 结果验收后按请求者结论运行 `sw confirm <job> --note "<结论>"`。这是显式记录，不代表命令调用者已获人工身份认证。
+- inbox 的稳定通知 ID 可用 `--ack-id` 确认；归档 / 固定 / 退役用 `sw admin`，费用与未知用量不要自行猜测。
+
+完整的采用范围和暂缓能力见包内 `docs/reference-integration.md`。
+
+## 与多任务编排的关系
 
 `supervised-workers` 管**多任务编排**（DAG、调度器、独立 worktree、集成合并门），适合 4–8 个子任务、小时级工程。
 `supervisor-worker`（本技能）管**单个 worker 生命周期**：派发 → settled → 验收 → 同 session 续跑，轻、贴 dsh 原生。

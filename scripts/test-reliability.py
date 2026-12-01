@@ -9,6 +9,7 @@ import io
 import json
 import os
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,20 @@ task = sys.stdin.read().strip()
 print(json.dumps({"type": "session", "sessionId": "offline-session"}), flush=True)
 if task == "weaken":
     Path("test_value.py").write_text("def test_value():\n    pass\n")
+if task == "edit":
+    Path("code.py").write_text("value = 2\n")
+    Path("old.txt").unlink(missing_ok=True)
+    Path("new.txt").write_text("created")
+if task == "new-failure":
+    Path("regression.txt").write_text("new failure")
+if task in ("counter", "slow-counter"):
+    count = Path("runs.txt")
+    count.write_text(str(int(count.read_text()) + 1) if count.exists() else "1")
+if task in ("slow", "slow-counter"):
+    Path("slow.ready").write_text("ready")
+    time.sleep(1.5)
+if task == "weaken-config":
+    Path("pytest.ini").write_text("[pytest]\naddopts = --ignore=tests/critical\n")
 if task == "long":
     child = subprocess.Popen([sys.executable, "-c",
         "import signal,time;from pathlib import Path;"
@@ -407,6 +422,252 @@ class Reliability(unittest.TestCase):
                 patch.object(sw.os, "kill") as kill, self.assertRaises(RuntimeError):
             sw.stop_worker({"pid": 12345, "process_started": "original"})
         kill.assert_not_called()
+
+
+    def start(self, task, *args, job="test-job", code=0):
+        self.cli("run", task, "--job", job, "--agent", "dsh", "--quiet", *args, code=code)
+        return self.h / "jobs" / job
+
+    def baseline_runner(self, recognized=True):
+        script = self.cwd / "runner.py"
+        script.write_text("import sys\nfrom pathlib import Path\n"
+                          + ("print('FAILED tests/test_old.py::test_old - broken')\n" if recognized else "print('unknown error')\n")
+                          + "if Path('regression.txt').exists():\n    print('FAILED tests/test_new.py::test_new - broken')\n"
+                          + "sys.exit(1)\n")
+        return shlex.quote(sys.executable) + " runner.py"
+
+    def test_baseline_classifies_preexisting_without_implicit_pass(self):
+        command = self.baseline_runner()
+        d = self.start("ok", "--baseline", "--verify", command, code=1)
+        receipt = sw.load_json(d / "verdict.json")
+        self.assertEqual(receipt["baseline_comparison"]["classification"], "preexisting")
+        self.assertEqual(receipt["verdict"], "fail")
+
+    def test_baseline_explicit_allow_and_new_failure(self):
+        command = self.baseline_runner()
+        d = self.start("ok", "--baseline", "--verify", command, "--allow-preexisting", job="old")
+        receipt = sw.load_json(d / "verdict.json")
+        self.assertTrue(receipt["preexisting_accepted"])
+        self.assertEqual(receipt["exit"], 1)
+        self.cli("verify", d.name, "--check")
+        d = self.start("new-failure", "--baseline", "--verify", command, "--allow-preexisting", job="new", code=1)
+        self.assertEqual(sw.load_json(d / "verdict.json")["baseline_comparison"]["classification"], "new_failures")
+
+    def test_unknown_baseline_and_changed_command_stay_failed(self):
+        command = self.baseline_runner(recognized=False)
+        d = self.start("ok", "--baseline", "--verify", command, "--allow-preexisting", code=1)
+        self.assertEqual(sw.load_json(d / "verdict.json")["baseline_comparison"]["classification"], "unknown")
+        command = self.baseline_runner()
+        self.cli("verify", d.name, "--cmd", command + " --different", code=1)
+        self.assertFalse(sw.load_json(d / "verdict.json")["baseline_comparison"]["same_command"])
+
+    def test_snapshot_scope_and_restore_preserve_original_dirty_files(self):
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
+        (self.cwd / "code.py").write_text("committed content\n")
+        subprocess.run(["git", "add", "code.py"], cwd=str(self.cwd), check=True)
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Offline Test",
+                        "-c", "user.email=offline@example.invalid", "commit", "-qm", "baseline"],
+                       cwd=str(self.cwd), check=True)
+        (self.cwd / "code.py").write_text("original dirty content\n")
+        (self.cwd / "code.py").chmod(0o755)
+        (self.cwd / "old.txt").write_text("keep me")
+        d = self.start("edit", "--snapshot", "--scope", "code.py", "--verify", "true", code=1)
+        receipt = sw.load_json(d / "verdict.json")
+        self.assertFalse(receipt["scope_ok"])
+        preview = json.loads(self.cli("diff", d.name, code=1).stdout)
+        self.assertEqual(preview["outside_scope"], ["new.txt", "old.txt"])
+        self.cli("restore", d.name)
+        self.assertTrue((self.cwd / "new.txt").exists())
+        result = json.loads(self.cli("restore", d.name, "--apply").stdout)
+        self.assertTrue(Path(result["backup"]).is_dir())
+        self.assertEqual((self.cwd / "code.py").read_text(), "original dirty content\n")
+        self.assertEqual((self.cwd / "code.py").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.cwd / "old.txt").read_text(), "keep me")
+        self.assertFalse((self.cwd / "new.txt").exists())
+        self.assertIsNone(sw.load_meta(d)["verdict"])
+
+    def test_restore_refuses_later_edits_even_after_diff(self):
+        (self.cwd / "code.py").write_text("before")
+        d = self.start("edit", "--snapshot")
+        (self.cwd / "code.py").write_text("user changed this after delivery")
+        self.cli("diff", d.name)
+        self.cli("restore", d.name, "--apply", code=2)
+        self.assertEqual((self.cwd / "code.py").read_text(), "user changed this after delivery")
+
+    def test_snapshot_limits_fail_before_worker(self):
+        (self.cwd / "big.bin").write_bytes(b"x" * (1024 * 1024 + 1))
+        d = self.start("counter", "--snapshot", "--snapshot-max-mb", "1", code=1)
+        self.assertFalse((self.cwd / "runs.txt").exists())
+        self.assertIn("snapshot limit", sw.load_meta(d)["result"]["preview"])
+
+    def test_test_config_weakening_and_strict_command(self):
+        (self.cwd / "pytest.ini").write_text("[pytest]\n")
+        d = self.start("weaken-config", "--protect-tests", "--verify", "true", code=1)
+        self.assertIn("test ignore/selection", str(sw.load_json(d / "verdict.json")["test_audit"]))
+        for command in ("pytest -k fast", "pytest --passWithNoTests", "pytest; true", "echo good"):
+            self.cli("run", "counter", "--strict-tests", "--verify", command, code=2)
+        self.assertFalse((self.cwd / "runs.txt").exists())
+
+    def test_request_replay_and_conflict_do_not_execute_twice(self):
+        args = ("--request-id", "request-1", "--verify", "true")
+        d = self.start("counter", *args)
+        out = self.cli("run", "counter", "--job", d.name, "--agent", "dsh", "--quiet", *args)
+        self.assertTrue(json.loads(out.stdout)["replayed"])
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+        self.cli("run", "different", "--job", d.name, "--agent", "dsh", "--quiet", *args, code=2)
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+
+    def test_concurrent_requests_launch_only_one_worker(self):
+        args = [sys.executable, str(CLI), "run", "slow-counter", "--request-id", "same-id",
+                "--agent", "dsh", "--quiet"]
+        processes = [subprocess.Popen(args, cwd=str(self.cwd), env=self.env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
+        try:
+            codes = [p.wait(timeout=10) for p in processes]
+            self.assertIn(0, codes)
+            self.assertTrue(set(codes) <= {0, 3})
+            self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+            self.assertEqual(len(list((self.h / "jobs").iterdir())), 1)
+        finally:
+            for p in processes:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+    def test_scope_without_gate_still_blocks_success(self):
+        d = self.start("edit", "--scope", "code.py", code=1)
+        self.assertFalse(sw.load_meta(d)["verdict"]["scope_ok"])
+
+    def test_pending_request_never_resubmits_and_continue_replay(self):
+        d = self.start("ok", "--verify", "true")
+        self.cli("continue", d.name, "counter", "--request-id", "continue-1")
+        self.cli("continue", d.name, "counter", "--request-id", "continue-1")
+        self.wait_for(lambda: sw.load_meta(d).get("state") == "verified")
+        self.assertEqual(len(sw.load_meta(d)["rounds"]), 2)
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+        # 模拟副作用发生前后被中断的准入：不靠重试猜测结果。
+        args = types.SimpleNamespace(home=str(self.h), job="pending", request_id="pending-1", func=lambda a: (_ for _ in ()).throw(OSError("crash")))
+        with self.assertRaises(OSError):
+            sw.request_command(args)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sw.request_command(args), 3)
+
+    def test_notice_dedup_ack_and_owner_file_collision(self):
+        d, meta = self.job()
+        meta.update(owner="a/b", target="a/b")
+        for _ in range(3):
+            sw.emit_notice(self.h, d, meta)
+        p = sw.notice_path(self.h, "a/b")
+        rows = sw.read_jsonl(p)
+        self.assertEqual(len(rows), 1)
+        other = dict(meta, owner="a?b", job="other")
+        sw.emit_notice(self.h, d, other)
+        notice_id = rows[0]["id"]
+        self.cli("inbox", "--owner", "a/b", "--ack-id", notice_id)
+        self.cli("inbox", "--owner", "a/b", "--ack-id", notice_id)
+        self.assertEqual(json.loads(self.cli("inbox", "--owner", "a/b").stdout)["count"], 0)
+        self.assertEqual(json.loads(self.cli("inbox", "--owner", "a?b").stdout)["count"], 1)
+        self.assertEqual(sw.notice_stats(self.h)[1], {"a?b": 1})
+
+    def test_owner_overview_does_not_include_suffix_or_other_jobs(self):
+        d, meta = self.job()
+        meta["owner"] = "long-owner"
+        sw.save_meta(d, meta)
+        sw.emit_notice(self.h, d, meta)
+        view = sw.build_overview(self.h, owner="owner")
+        self.assertEqual(view["jobs"], [])
+        self.assertEqual(view["unread"]["byOwner"], {"owner": 0})
+        self.assertEqual(len(sw.build_overview(self.h, owner="long-owner")["jobs"]), 1)
+
+    def test_event_pages_are_bounded_resume_partial_and_keep_consumer_cursor(self):
+        sw.agent_init_offset(self.h)
+        path = self.h / "registry.jsonl"
+        for n in range(4):
+            sw.append_jsonl(path, {"event": "test", "job": "a" if n % 2 else "b", "n": n})
+        first = json.loads(self.cli("events", "--limit", "2").stdout)
+        self.assertEqual(len(first["events"]), 2)
+        second = json.loads(self.cli("events", "--cursor", str(first["cursor"])).stdout)
+        self.assertEqual([r["n"] for r in second["events"]], [2, 3])
+        with path.open("ab") as f:
+            f.write(b'{"event":"partial"')
+        result = sw.event_page(self.h, second["cursor"])
+        self.assertEqual(result["cursor"], second["cursor"])
+        with path.open("ab") as f:
+            f.write(b'}\n')
+        self.assertEqual(sw.event_page(self.h, result["cursor"])["events"][0]["event"], "partial")
+        self.assertEqual((self.h / "agent.offset").read_text(), "0")
+        self.cli("events", "--cursor", "1", code=2)
+
+    def test_admin_and_prune_protect_active_pinned_and_unread(self):
+        d = self.start("ok", "--verify", "true")
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.cli("inbox", "--ack")
+        self.cli("admin", d.name, "pin")
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.cli("admin", d.name, "archive")
+        self.assertEqual(json.loads(self.cli("list").stdout), [])
+        self.assertEqual(len(json.loads(self.cli("list", "--all").stdout)), 1)
+        self.cli("admin", d.name, "retire")
+        self.cli("continue", d.name, "counter", code=2)
+        self.cli("admin", d.name, "unpin")
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+        d, meta = self.job()
+        meta.update(state="running", created="2000-01-01T00:00:00+00:00")
+        sw.save_meta(d, meta)
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+
+    def test_confirmation_requires_fresh_gate_and_is_reset_on_verify(self):
+        d = self.start("ok", "--verify", "true")
+        self.cli("confirm", d.name, "--note", "reviewed")
+        self.assertEqual(sw.load_meta(d)["confirmation"]["note"], "reviewed")
+        self.cli("verify", d.name)
+        self.assertIsNone(sw.load_meta(d)["confirmation"])
+        (self.cwd / "later.py").write_text("changed")
+        self.cli("confirm", d.name, code=2)
+
+    def test_metrics_leave_missing_usage_and_durations_unknown(self):
+        self.job()
+        report = json.loads(self.cli("metrics").stdout)
+        self.assertIsNone(report["cost"])
+        self.assertIsNone(report["tokens"])
+        self.assertIsNone(report["pass_rate"])
+        self.assertIsNone(report["median_seconds"])
+
+    def test_plan_and_review_default_to_dsh(self):
+        self.job()
+        with patch.dict(os.environ, self.env), patch.object(sw, "_spawn_bg", return_value=123) as spawn, contextlib.redirect_stdout(io.StringIO()):
+            sw.main(["review", "test-job", "--bg"])
+            self.assertEqual(spawn.call_args.args[1][3], "dsh")
+            sw.main(["plan", "goal", "--bg"])
+            self.assertEqual(spawn.call_args.args[1][3], "dsh")
+        self.assertEqual(sw.pipeline_config(self.h)["reviewAgent"], "dsh")
+
+    def test_exclusive_queue_can_cancel_without_launching(self):
+        processes = []
+        try:
+            for job, task in (("first", "slow"), ("second", "counter")):
+                p = subprocess.Popen([sys.executable, str(CLI), "run", task, "--job", job,
+                                      "--agent", "dsh", "--quiet", "--exclusive"], cwd=str(self.cwd),
+                                     env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                processes.append(p)
+                if job == "first":
+                    self.wait_for(lambda: (self.cwd / "slow.ready").exists())
+            d = self.h / "jobs" / "second"
+            self.wait_for(lambda: (d / "meta.json").exists())
+            self.assertEqual(sw.load_meta(d)["state"], "queued")
+            self.cli("cancel", "second")
+            self.assertEqual(processes[1].wait(timeout=5), 1)
+            self.assertEqual(processes[0].wait(timeout=5), 0)
+            self.assertFalse((self.cwd / "runs.txt").exists())
+        finally:
+            for p in processes:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
 
 
 if __name__ == "__main__":

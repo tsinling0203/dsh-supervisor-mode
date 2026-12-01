@@ -60,6 +60,8 @@ window.__ModuleLoader__.load({
           badge(job.state + (job.alive === false ? ' · 进程已退' : ''), color),
           job.verdict ? badge('verify ' + job.verdict, job.verdict === 'pass' ? T.ok : T.bad) : null,
           job.unread ? badge('未读通知 ' + job.unread, T.warn) : null,
+          job.pinned ? badge('已固定', T.dim) : null,
+          job.confirmed ? badge('已确认', T.ok) : null,
           h('span', { style: { flex: 1 } }),
           h('span', { style: { fontFamily: mono, fontSize: 10, color: T.dim } },
             clock(job.secs) + ' · ' + job.mode + ' · ' + String(job.cwd || '').split('/').pop()),

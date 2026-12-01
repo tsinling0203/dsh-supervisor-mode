@@ -44,7 +44,7 @@ sw dispatch "<task>" [--cwd DIR] [--owner ID] [--target SESSION] [--job ID]
 | 事件 | 默认动作 |
 |---|---|
 | `settle` + gate fail | `continue` 一次（带 gate 的 exit/stderr 摘要），上限 `autoContinueOnVerifyFail` |
-| `settle` + gate pass | `autoReview` 打开时跑 `sw review`（codex）；FAIL 则 `continue` 一次（带 review 摘要） |
+| `settle` + gate pass | `autoReview` 打开时跑 `sw review`（默认 dsh，其他引擎显式配置）；FAIL 则 `continue` 一次（带 review 摘要） |
 | `stalled` / `reaped` | `autoContinueOnStall` 次内自动续跑，否则写通知 |
 
 ```bash

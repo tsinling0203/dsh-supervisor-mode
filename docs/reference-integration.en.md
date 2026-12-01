@@ -1,0 +1,35 @@
+# Reference capability comparison and integration
+
+[中文](reference-integration.md) · [Commands](COMMANDS.en.md)
+
+Reviewed on 2026-12-01, using pinned local clones:
+[dsh-task-suite](https://github.com/qiqll/dsh-task-suite/tree/15f3e1af1f49db94a3fa22ed971b1bbd74d81ed5) and
+[harness-supervisor](https://github.com/Chenpi-Sakura/harness-supervisor/tree/b67ab392e5e8a08f46d4d727a2aaa2708772d5e7).
+The Python 3.9 CLI uses independent implementations with the standard library. See [NOTICE](../NOTICE.md) for attribution and MIT terms.
+
+| Capability | Integration and limits |
+|---|---|
+| Test weakening audit | `--protect-tests` covers removed cases, fewer assertions, skip/only/todo, commented assertions and test filtering configuration; heuristic warnings can be explicitly approved once |
+| Machine acceptance and artifacts | Existing gates and globs, with SHA-256 receipts and `verify --check` |
+| Before/after test comparison | `--baseline` runs the same gate before the worker; recognizes some pytest, unittest, Go and TAP failure identities |
+| Existing failures | Fail by default; `--allow-preexisting` explicitly permits identified existing failures while keeping the actual exit code; unknown formats, timeout and changed commands stay failed |
+| Test command constraints | Optional `--strict-tests` rejects shell composition and common selection/ignore flags; no guessed runner coverage |
+| Git and plain directory snapshots | `--snapshot` captures actual starting files, including dirty content; respects Git ignore and dependency/cache exclusions, bounded to 100 MB / 10000 files by default |
+| Change and scope audit | `diff` lists additions/modifications/deletions; `--scope` prevents passing after out-of-scope changes; ignored files are excluded |
+| Restore | Preview by default, explicit `--apply`, backup first, only recorded changes; refuse later edits, no automatic Git reset |
+| Serial workspace access | Optional `--exclusive` across participating jobs with the same SW_HOME and cwd, including baseline and automatic gates; no coordination with editors or other state roots |
+| Final confirmation | `confirm --note` checks verification, review and fingerprint before recording a conclusion; optional, not human identity authentication |
+| Event recovery | Durable cursor, complete lines, consumer lock, retries and round guards; initial start skips history |
+| Bounded lifecycle history | `events --cursor --limit` and `/events.json`; byte cursor is separate from the consumer, truncation is explicit; no continuity across compaction |
+| Request idempotency | `--request-id` on run/dispatch/continue persists admission before execution; reject conflicts, return exit 3 for uncertain outcomes without repeating work |
+| Durable notifications | Stable IDs, deduplication and idempotent `inbox --ack-id`; shared write/ack locks; no new external messaging |
+| Record lifecycle | Reversible pin/archive/retire; prune protects active, verifying, watched, pinned and unread records; native session files remain |
+| Ownership | Exact owner filtering for overview jobs and notices; local HTTP still has no authentication |
+| Metrics | Verification coverage/pass rate, first-round passes and duration samples; unknown tokens/cost remain null |
+| Native session continuation | Existing CLI session/thread support retained; no claimed live process takeover or ACP support |
+| Process handling | Independent worker/gate process groups, TERM then KILL, PID identity checks and legacy PID compatibility; Windows not tested |
+
+Deliberately deferred: Markdown priority/dependency pools and DAG scheduling (a separate `supervised-workers` protocol already exists), automatic worktree/merge/commit attribution policies, MCP/IPC and RPC/ACP runtime adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a separate paginated web application.
+These require separate public contracts or host integration. This release does **not** claim to include every feature of both upstream projects.
+
+Offline tests use the real CLI with temporary directories and a local fake dsh. A separate native DSH file task on 2026-12-01 hit the OpenCode Go monthly quota (HTTP 429); it correctly recorded execution error and failed verification, and is not counted as a successful real model run.

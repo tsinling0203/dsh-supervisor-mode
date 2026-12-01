@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import glob
 import hashlib
 import html
@@ -29,7 +30,9 @@ import os
 import re
 import shutil
 import signal
+import shlex
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -58,6 +61,7 @@ def home(args) -> Path:
 
 
 def job_dir(h: Path, job: str) -> Path:
+    validate_job_id(job)
     d = h / "jobs" / job
     if not d.is_dir():
         die(f"no such job: {job}")
@@ -100,7 +104,7 @@ def write_atomic(path: Path, text: str) -> None:
 
 
 @contextmanager
-def file_lock(path: Path):
+def file_lock(path: Path, blocking: bool = True):
     """CLI 和守护进程共享的短期文件锁，进程退出后由系统释放。"""
     with path.open("a+b") as stream:
         if os.name == "nt":
@@ -108,10 +112,10 @@ def file_lock(path: Path):
             stream.write(b"\0")
             stream.flush()
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:
@@ -286,6 +290,11 @@ def new_job_id() -> str:
     return f"w-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
 
 
+def validate_job_id(job: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", job):
+        die("invalid job ID")
+
+
 def cmd_dispatch(a) -> int:
     h = home(a)
     a.mode = "dispatch"
@@ -293,7 +302,7 @@ def cmd_dispatch(a) -> int:
     spawn_round(a, h, d, meta, task=a.task, kind="dispatch")
     ensure_patrol(h)
     print(json.dumps({"job": job, "mode": "detached", "owner": meta["owner"],
-                      "target": meta["target"], "state": "running", "dir": str(d),
+                      "target": meta["target"], "state": "queued", "dir": str(d),
                       "follow": f"sw wait {job}",
                       "wake": f"run_in_background: sw wait {job} --timeout 3600   # 唯一的完工唤醒通道",
                       "warning": "detached：不在 dsh Jobs 面板、完成不会通知；必须挂 wake 或改用 sw run",
@@ -305,7 +314,14 @@ def cmd_dispatch(a) -> int:
 # ---------------------------------------------------------------- run（由 dsh job 托管，前台阻塞）
 
 def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
+    if getattr(a, "baseline", False) and not a.verify:
+        die("--baseline requires --verify")
+    if getattr(a, "allow_preexisting", False) and not getattr(a, "baseline", False):
+        die("--allow-preexisting requires --baseline")
+    if getattr(a, "strict_tests", False):
+        validate_test_command(a.verify or "")
     job = a.job or new_job_id()
+    validate_job_id(job)
     d = h / "jobs" / job
     if d.exists():
         die(f"job already exists: {job}")
@@ -365,13 +381,15 @@ def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
         "sandbox": getattr(a, "sandbox", None) or wd["sandbox"],
         "agent_name": wd.get("agentName"),
         "protect_tests": bool(getattr(a, "protect_tests", False)),
+        "baseline": bool(getattr(a, "baseline", False)),
+        "snapshot": bool(getattr(a, "snapshot", False) or getattr(a, "baseline", False) or getattr(a, "scope", None)),
+        "scope": getattr(a, "scope", None) or [],
+        "exclusive": bool(getattr(a, "exclusive", False)),
+        "strict_tests": bool(getattr(a, "strict_tests", False)),
+        "allow_preexisting": bool(getattr(a, "allow_preexisting", False)),
+        "snapshot_max_bytes": getattr(a, "snapshot_max_mb", 100) * 1024 * 1024,
+        "snapshot_max_files": getattr(a, "snapshot_max_files", 10000),
     }
-    if meta["protect_tests"]:
-        baseline = {}
-        for path in workspace_paths(cwd, h):
-            if is_test_file(path.relative_to(cwd)) and path.is_file():
-                baseline[str(path.relative_to(cwd))] = test_metrics(path)
-        write_atomic(d / "test-baseline.json", json.dumps(baseline, ensure_ascii=False, indent=2))
     save_meta(d, meta)
     (d / "task.md").write_text(a.task + "\n", "utf-8")
     if a.verify:
@@ -525,8 +543,19 @@ def cmd__run(a) -> int:
 
 def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
                session_id: str | None, mirror: bool = False) -> int:
+    with file_lock(d / "job.lock"):
+        current = load_meta(d)
+        if current.get("state") != "queued" or n != len(current.get("rounds") or []) or job_alive(current.get("watcher_pid")):
+            return 1
+        meta.update(watcher_pid=os.getpid())
+        save_meta(d, meta)
     try:
-        return _run_once(h, d, meta, n, rd, task, session_id, mirror=mirror)
+        with workspace_lease(h, d, meta):
+            if load_meta(d).get("state") == "canceled":
+                return 1
+            if n == 1:
+                prepare_baseline(h, d, meta)
+            return _run_once(h, d, meta, n, rd, task, session_id, mirror=mirror)
     except BaseException as e:  # 兜底：绝不把 job 留在 running
         if len(load_meta(d).get("rounds") or []) != n:
             return 1
@@ -542,6 +571,12 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         registry(h, "settle", meta, round=n, exit=None, outcome=meta.get("outcome"), crash=repr(e))
         emit_notice(h, d, meta)
         return 1
+    finally:
+        with file_lock(d / "job.lock"):
+            current = load_meta(d)
+            if len(current.get("rounds") or []) == n and current.get("watcher_pid") == os.getpid():
+                current.pop("watcher_pid", None)
+                save_meta(d, current)
 
 
 def _mirror(line: str) -> None:
@@ -824,12 +859,18 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         save_meta(d, meta)
     if meta.get("state") != "canceled" and meta.get("verify_cmd") and not meta.get("verdict"):
         try:
-            run_verify(h, d, meta, cmd=meta["verify_cmd"], expect=meta.get("expect") or [])
+            run_verify(h, d, meta, cmd=meta["verify_cmd"], expect=meta.get("expect") or [], _lease_held=True)
         except Exception as e:
             meta["verdict"] = {"verdict": "fail", "error": repr(e)}
             save_meta(d, meta)
             registry(h, "verify", meta, verdict="error", error=repr(e))
 
+    if meta.get("snapshot"):
+        changes = record_changes(h, d, meta)
+        if changes["outside_scope"] and not meta.get("verdict"):
+            meta["verdict"] = {"verdict": "fail", "scope_ok": False,
+                               "outside_scope": changes["outside_scope"], "file": str(d / "changes.json")}
+            save_meta(d, meta)
     registry(h, "settle", meta, round=n, exit=code, outcome=meta.get("outcome"), pid=proc.pid)
     emit_notice(h, d, meta)
     return 0
@@ -853,7 +894,7 @@ def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
     if path == cwd or cwd not in path.parents:
         return False
     relative = path.relative_to(cwd)
-    return relative.parts[0] in {"jobs", "notices", "plans"} or (
+    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases"} or (
         len(relative.parts) == 1 and (
             path.name in {"config.json", "registry.jsonl", "pipeline.jsonl", "fallback.log", "dashboard.html"}
             or path.name.startswith(("agent.", "patrol.", "serve."))))
@@ -921,10 +962,248 @@ def workspace_evidence(cwd: str, h: Path, expect: list[str]) -> dict:
     return {"sha256": hashlib.sha256(payload).hexdigest(), "files": len(entries), "head": head}
 
 
+@contextmanager
+def workspace_lease(h: Path, d: Path, meta: dict, cancelable: bool = True):
+    """可选同目录串行；等待中的任务可以取消，锁仅协调同 SW_HOME 的 sw。"""
+    if not meta.get("exclusive"):
+        yield
+        return
+    leases = h / "leases"
+    leases.mkdir(exist_ok=True)
+    key = hashlib.sha256(str(Path(meta["cwd"]).resolve()).encode()).hexdigest()
+    while True:
+        lock = file_lock(leases / (key + ".lock"), blocking=False)
+        try:
+            lock.__enter__()
+            break
+        except (BlockingIOError, PermissionError):
+            if cancelable and load_meta(d).get("state") == "canceled":
+                yield
+                return
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def validate_test_command(cmd: str) -> None:
+    if not cmd.strip() or re.search(r"[;|&`<>\n\r]|\$\(", cmd):
+        die("--strict-tests requires one test command without shell composition")
+    tokens = shlex.split(cmd)
+    banned = {"-k", "-t", "--lf", "--last-failed", "--co", "--collect-only",
+              "--deselect", "--ignore", "--ignore-glob", "--passWithNoTests",
+              "--testNamePattern", "--testPathIgnorePatterns", "--test-name-pattern"}
+    if any(token.split("=", 1)[0] in banned for token in tokens):
+        die("--strict-tests rejects test selection/ignore and empty-suite success flags")
+    if tokens[0] in {"true", "echo", "printf", "exit"}:
+        die("--strict-tests requires a test runner")
+
+
+def failed_test_ids(text: str) -> list[str]:
+    """仅识别有测试身份的失败，未知格式保持失败，避免用摘要猜测既有失败。"""
+    ids = set()
+    for line in text.splitlines():
+        match = re.match(r"^(?:FAILED|ERROR) (\S+)", line)
+        if match:
+            ids.add("pytest:" + match[1])
+        match = re.match(r"^(?:FAIL|ERROR): (test_\S+ \([^\n]+\))", line)
+        if match:
+            ids.add("unittest:" + match[1])
+        match = re.match(r"^\s*--- FAIL: (\S+)", line)
+        if match:
+            ids.add("go:" + match[1])
+        match = re.match(r"^not ok \d+ - (.+)$", line)
+        if match:
+            ids.add("tap:" + match[1])
+    return sorted(ids)
+
+
+def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
+                 canceled=None) -> dict:
+    """完整输出落盘；内存仅保存尾部和失败用例身份，超时清理整个进程组。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    started = now()
+    with (out_dir / "stdout.log").open("wb") as out, (out_dir / "stderr.log").open("wb") as err:
+        proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=out, stderr=err,
+                                stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
+        deadline = time.monotonic() + max(1, timeout)
+        timed_out = False
+        while proc.poll() is None:
+            if time.monotonic() >= deadline or (canceled and canceled()):
+                timed_out = True
+                stop_worker({"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None}, proc)
+                break
+            time.sleep(0.05)
+        code = proc.wait()
+    tails, failures, complete = [], set(), True
+    for name in ("stdout.log", "stderr.log"):
+        path = out_dir / name
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 6000))
+            tails.append(stream.read().decode("utf-8", errors="replace"))
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            continuation = False
+            while True:
+                line = stream.readline(65537)
+                if not line:
+                    break
+                if len(line) > 65536 or continuation:
+                    continuation = not line.endswith("\n")
+                    complete = False
+                    continue
+                ids = failed_test_ids(line)
+                if len(failures) + len(ids) > 10000:
+                    complete = False
+                else:
+                    failures.update(ids)
+    return {"cmd": cmd, "exit": 124 if timed_out else code, "timed_out": timed_out,
+            "started": started, "ended": now(), "failures": sorted(failures),
+            "stdout_tail": tails[0][-4000:], "stderr_tail": tails[1][-2000:],
+            "logs": str(out_dir), "failure_ids_complete": complete}
+
+
+def capture_manifest(h: Path, meta: dict) -> dict:
+    root = Path(meta["cwd"]).resolve()
+    files, size = {}, 0
+    for path in workspace_paths(root, h.resolve()):
+        if not path.exists() and not path.is_symlink():
+            continue
+        name = str(path.relative_to(root))
+        files[name] = file_digest(path)
+        size += 0 if path.is_symlink() else path.stat().st_size
+        if len(files) > meta.get("snapshot_max_files", 10000) or size > meta.get("snapshot_max_bytes", 100 * 1024 * 1024):
+            raise ValueError("snapshot limit exceeded; increase --snapshot-max-mb / --snapshot-max-files or adjust ignore rules")
+    return {"v": 1, "cwd": str(root), "created": now(), "bytes": size, "files": files}
+
+
+def safe_file(root: Path, name: str) -> Path:
+    relative = Path(name)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError(f"invalid snapshot path: {name}")
+    path = root / relative
+    if any(parent.is_symlink() for parent in path.parents if parent != root and root in parent.parents):
+        raise ValueError(f"symlink parent requires manual handling: {name}")
+    return path
+
+
+def copy_snapshot_file(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_symlink():
+        target.symlink_to(os.readlink(str(source)))
+    else:
+        shutil.copy2(str(source), str(target), follow_symlinks=False)
+
+
+def prepare_baseline(h: Path, d: Path, meta: dict) -> None:
+    if meta.get("baseline"):
+        result = execute_gate(meta["verify_cmd"], meta["cwd"], d / "baseline-gate", 1800,
+                              canceled=lambda: load_meta(d).get("state") == "canceled")
+        write_atomic(d / "baseline-verdict.json", json.dumps(result, ensure_ascii=False, indent=2))
+    if load_meta(d).get("state") == "canceled":
+        raise ValueError("canceled while collecting baseline")
+    root = Path(meta["cwd"])
+    if meta.get("snapshot"):
+        manifest = capture_manifest(h, meta)
+        dest = d / "snapshot" / "files"
+        for name, digest in manifest["files"].items():
+            source, target = safe_file(root, name), safe_file(dest, name)
+            copy_snapshot_file(source, target)
+            if file_digest(target) != digest:
+                raise ValueError(f"file changed while snapshotting: {name}")
+        write_atomic(d / "snapshot.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    if meta.get("protect_tests"):
+        baseline = {str(path.relative_to(root)): test_metrics(path)
+                    for path in workspace_paths(root, h)
+                    if (is_test_file(path.relative_to(root)) or is_test_config(path)) and path.is_file()}
+        write_atomic(d / "test-baseline.json", json.dumps(baseline, ensure_ascii=False, indent=2))
+
+
+def record_changes(h: Path, d: Path, meta: dict, persist: bool = True) -> dict:
+    before = load_json(d / "snapshot.json")
+    if not before:
+        raise ValueError("workspace snapshot is missing")
+    current = capture_manifest(h, meta)
+    old, new = before["files"], current["files"]
+    added = sorted(set(new) - set(old))
+    deleted = sorted(set(old) - set(new))
+    modified = sorted(name for name in set(old) & set(new) if old[name] != new[name])
+    changed = sorted(added + deleted + modified)
+    outside = [name for name in changed if meta.get("scope") and not any(
+        fnmatch.fnmatchcase(name, pattern) for pattern in meta["scope"])]
+    result = {"added": added, "deleted": deleted, "modified": modified,
+              "outside_scope": outside, "round": len(meta.get("rounds") or []), "after": current}
+    if persist:
+        write_atomic(d / "changes.json", json.dumps(result, ensure_ascii=False, indent=2))
+    return result
+
+
+def cmd_diff(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    result = record_changes(h, d, load_meta(d), persist=False)
+    print(json.dumps({key: value for key, value in result.items() if key != "after"}, ensure_ascii=False, indent=2))
+    return 1 if result["outside_scope"] else 0
+
+
+def cmd_restore(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    with workspace_lease(h, d, load_meta(d), cancelable=False), file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        if meta.get("state") in ("queued", "running") or job_alive(meta.get("verification_pid")):
+            die("cannot restore an active job")
+        before, changes = load_json(d / "snapshot.json"), load_json(d / "changes.json")
+        if not before or not changes or changes.get("round") != len(meta.get("rounds") or []):
+            die("restore requires a snapshot and recorded changes for the current round")
+        names = sorted(changes["added"] + changes["deleted"] + changes["modified"])
+        root = Path(meta["cwd"]).resolve()
+        conflicts = []
+        for name in names:
+            path = safe_file(root, name)
+            expected = changes["after"]["files"].get(name, "missing")
+            if file_digest(path) != expected or (path.is_dir() and not path.is_symlink()):
+                conflicts.append(name)
+            if name in before["files"] and file_digest(safe_file(d / "snapshot" / "files", name)) != before["files"][name]:
+                conflicts.append(name + " (snapshot changed)")
+        if conflicts:
+            die("restore conflicts; files changed since recorded delivery: " + ", ".join(conflicts))
+        backup = None
+        if a.apply:
+            backup = d / ("restore-backup-" + uuid.uuid4().hex[:8])
+            for name in names:
+                path = safe_file(root, name)
+                if path.exists() or path.is_symlink():
+                    copy_snapshot_file(path, safe_file(backup / "files", name))
+            backup.mkdir(parents=True, exist_ok=True)
+            backup_manifest = {"v": 1, "cwd": str(root), "created": now(),
+                               "files": {name: changes["after"]["files"][name] for name in names if name in changes["after"]["files"]},
+                               "missing": [name for name in names if name not in changes["after"]["files"]]}
+            write_atomic(backup / "manifest.json", json.dumps(backup_manifest, ensure_ascii=False, indent=2))
+            meta.update(state="settled", verdict=None, review=None, confirmation=None)
+            save_meta(d, meta)
+            registry(h, "restore_start", meta, backup=str(backup))
+            for name in names:
+                path = safe_file(root, name)
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+                if name in before["files"]:
+                    copy_snapshot_file(safe_file(d / "snapshot" / "files", name), path)
+            registry(h, "restore", meta, backup=str(backup))
+        print(json.dumps({"job": a.job, "applied": bool(a.apply), "files": names,
+                          "backup": str(backup) if backup else None}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def is_test_file(path: Path) -> bool:
     return path.suffix in {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs"} and (
         bool(set(path.parts) & {"test", "tests", "__tests__"}) or
         bool(re.search(r"(^test_|^selftest|[._](test|spec)[._]|_test\.go$|^conftest\.py$)", path.name)))
+
+
+def is_test_config(path: Path) -> bool:
+    return path.name in {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "package.json"} or bool(
+        re.match(r"(?:jest|vitest|playwright)\.config\.", path.name))
 
 
 def test_metrics(path: Path) -> dict:
@@ -947,7 +1226,10 @@ def test_metrics(path: Path) -> dict:
             return {"sha256": file_digest(path), "error": "invalid Python syntax"}
     skips = len(re.findall(r"pytest\.(?:mark\.)?(?:skip|skipif|xfail)\b|unittest\.skip\w*\b|\.(?:skip|only|todo)\s*\(|\b(?:xit|xdescribe|xtest|fit|fdescribe)\s*\(|\bt\.Skip\w*\s*\(", lines))
     return {"sha256": file_digest(path), "names": sorted(set(names)),
-            "assertions": assertions, "skips": skips}
+            "assertions": assertions, "skips": skips,
+            "filters": sorted(set(line.strip() for line in lines.splitlines() if is_test_config(path) and re.search(
+                r"--deselect|--ignore|--lf\b|--passWithNoTests|collect_ignore|addopts|testPathIgnorePatterns|testIgnore|exclude|testMatch", line))),
+            "commented": sum(bool(re.match(r"\s*(?:#|//).*\b(?:assert|expect|test_|it\(|test\()", line)) for line in text.splitlines())}
 
 
 def audit_tests(h: Path, d: Path, meta: dict) -> dict:
@@ -956,7 +1238,7 @@ def audit_tests(h: Path, d: Path, meta: dict) -> dict:
         return {"warnings": ["test baseline is missing"], "changed": []}
     root = Path(meta["cwd"]).resolve()
     paths = {str(path.relative_to(root)) for path in workspace_paths(root, h.resolve())
-             if is_test_file(path.relative_to(root)) and path.is_file()}
+             if (is_test_file(path.relative_to(root)) or is_test_config(path)) and path.is_file()}
     changed, warnings = [], []
     for name in sorted(set(baseline) | paths):
         old = baseline.get(name)
@@ -983,11 +1265,18 @@ def audit_tests(h: Path, d: Path, meta: dict) -> dict:
                 warnings.append(f"{name}: assertion count decreased")
             if current["skips"] > old["skips"]:
                 warnings.append(f"{name}: skip/only/todo markers added")
+            if set(current.get("filters", [])) - set(old.get("filters", [])):
+                warnings.append(f"{name}: test ignore/selection configuration changed")
+            if current.get("commented", 0) > old.get("commented", 0):
+                warnings.append(f"{name}: commented test/assertion lines added")
     return {"warnings": warnings, "changed": changed}
 
 
 def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
-               timeout: int = 1800, allow_test_changes: bool = False) -> dict:
+               timeout: int = 1800, allow_test_changes: bool = False, _lease_held: bool = False) -> dict:
+    if meta.get("exclusive") and not _lease_held:
+        with workspace_lease(h, d, meta):
+            return run_verify(h, d, meta, cmd, expect, timeout, allow_test_changes, _lease_held=True)
     # gate 与下一轮 worker 不能同时修改同一个工作目录。锁不阻塞 cancel。
     with file_lock(d / "verify.lock"):
         with file_lock(d / "job.lock"):
@@ -1013,13 +1302,24 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
 
 def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                  timeout: int, allow_test_changes: bool) -> dict:
-    started = now()
-    try:
-        p = subprocess.run(cmd, shell=True, cwd=meta["cwd"], text=True,
-                           capture_output=True, timeout=timeout)
-        code, out, err = p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as e:
-        code, out, err = 124, (e.stdout or "") if isinstance(e.stdout, str) else "", "verify timeout"
+    if meta.get("strict_tests"):
+        validate_test_command(cmd)
+    gate = execute_gate(cmd, meta["cwd"], d / "verify-logs", timeout)
+    code, out, err = gate["exit"], gate["stdout_tail"], gate["stderr_tail"]
+    base = load_json(d / "baseline-verdict.json") if meta.get("baseline") else None
+    comparison = None
+    if base:
+        same = base.get("cmd") == cmd
+        failures = set(gate["failures"])
+        comparable = bool(same and base.get("exit") in (0, 1) and base.get("failure_ids_complete") and gate["failure_ids_complete"])
+        previous = set(base.get("failures") or []) if comparable and base.get("exit") == 1 else set()
+        comparison = {"same_command": same, "baseline_exit": base.get("exit"),
+                      "new_failures": sorted(failures - previous),
+                      "preexisting": sorted(failures & previous),
+                      "classification": "pass" if code == 0 else "unknown" if not comparable else "new_failures" if failures - previous else
+                          "preexisting" if code == 1 and failures and previous else "unknown"}
+    accepted_preexisting = bool(meta.get("allow_preexisting") and comparison
+                                and comparison["classification"] == "preexisting")
     arts = snapshot(meta["cwd"], expect) if expect else []
     arts_ok = all(x["count"] > 0 for x in arts)
     audit = audit_tests(h, d, meta) if meta.get("protect_tests") else None
@@ -1029,12 +1329,14 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         evidence_error = str(error)
     tests_ok = not audit or not audit["warnings"] or allow_test_changes
-    verdict = "pass" if code == 0 and arts_ok and tests_ok and evidence else "fail"
+    changes = record_changes(h, d, meta) if meta.get("snapshot") else None
+    scope_ok = not changes or not changes["outside_scope"]
+    verdict = "pass" if (code == 0 or accepted_preexisting) and arts_ok and tests_ok and scope_ok and evidence else "fail"
     v = {
         "verdict": verdict,
         "cmd": cmd,
         "exit": code,
-        "started": started,
+        "started": gate["started"],
         "ended": now(),
         "stdout_tail": (out or "")[-4000:],
         "stderr_tail": (err or "")[-2000:],
@@ -1045,13 +1347,20 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         "evidence_error": evidence_error,
         "test_audit": audit,
         "test_changes_approved": bool(allow_test_changes and audit and audit["warnings"]),
+        "baseline_comparison": comparison,
+        "preexisting_accepted": accepted_preexisting,
+        "scope_ok": scope_ok,
+        "changes": {key: value for key, value in changes.items() if key != "after"} if changes else None,
+        "logs": gate["logs"],
     }
     write_atomic(d / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
     meta["verify_cmd"] = cmd          # --cmd 覆盖后，后续续跑沿用新 gate
     meta["expect"] = expect
+    meta["confirmation"] = None
     meta["verdict"] = {"verdict": verdict, "exit": code, "cmd": cmd,
                        "expect_ok": arts_ok, "file": str(d / "verdict.json"),
-                       "workspace": evidence, "test_audit": audit}
+                       "workspace": evidence, "test_audit": audit, "ended": v["ended"],
+                       "baseline_comparison": comparison, "scope_ok": scope_ok}
     current = load_meta(d)
     if current.get("state") == "canceled":
         meta.update(state="canceled", outcome="canceled", settled=current.get("settled"))
@@ -1125,7 +1434,7 @@ def delivery_templates(meta: dict) -> dict:
 
 def job_hint(meta: dict) -> str:
     rounds = meta.get("rounds") or []
-    return rounds[-1]["dir"] if rounds else ""
+    return rounds[-1].get("dir", "") if rounds else ""
 
 
 def emit_notice(h: Path, d: Path, meta: dict) -> None:
@@ -1142,8 +1451,16 @@ def emit_notice(h: Path, d: Path, meta: dict) -> None:
         "job_dir": str(d),
         "session_id": meta.get("session_id"),
         "template": tpl,
+        "round": len(meta.get("rounds") or []),
+        "review": (meta.get("review") or {}).get("verdict"),
     }
-    append_jsonl(notice_path(h, meta.get("owner") or "main"), notice)
+    identity = {k: notice[k] for k in ("job", "owner", "round", "state", "outcome", "verdict", "review")}
+    notice["id"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    path = notice_path(h, meta.get("owner") or "main")
+    with file_lock(path.with_suffix(".lock")):
+        if any(row.get("id") == notice["id"] for row in read_jsonl(path)):
+            return
+        append_jsonl(path, notice)
 
 
 def cmd_suggest(a) -> int:
@@ -1157,20 +1474,22 @@ def cmd_inbox(a) -> int:
     h = home(a)
     owner = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
     p = notice_path(h, owner)
-    rows = read_jsonl(p)
-    if a.mode:
-        rows = [r for r in rows if (r.get("template") or {}).get(a.mode)]
-    unread = [r for r in rows if not r.get("read")]
-    if a.ack and not a.peek:
-        # 标记已读：整体重写
-        for r in rows:
-            r["read"] = True
-        tmp = p.with_suffix(".jsonl.tmp")
-        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), "utf-8")
-        tmp.replace(p)
+    with file_lock(p.with_suffix(".lock")):
+        rows = read_jsonl(p)
+        selected = [r for r in rows if r.get("owner", owner) == owner and (
+            not a.mode or (r.get("template") or {}).get(a.mode))]
+        unread = [r for r in selected if not r.get("read")]
+        ack_ids = set(getattr(a, "ack_id", None) or [])
+        if ack_ids - {r.get("id") for r in selected}:
+            die("unknown notice ID for this owner")
+        if (a.ack or ack_ids) and not a.peek:
+            for row in selected:
+                if a.ack or row.get("id") in ack_ids:
+                    row["read"] = True
+            write_atomic(p, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
     out = []
     for r in unread:
-        item = {k: r.get(k) for k in ("ts", "job", "outcome", "verdict", "state", "job_dir", "session_id")}
+        item = {k: r.get(k) for k in ("id", "round", "ts", "job", "outcome", "verdict", "state", "job_dir", "session_id")}
         if a.mode:
             item["message"] = (r.get("template") or {}).get(a.mode)
         out.append(item)
@@ -1197,6 +1516,8 @@ def cmd_continue(a) -> int:
     d = job_dir(h, a.job)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
+        if meta.get("retired"):
+            die("job is retired; use sw admin <job> unretire first")
         expected_round = getattr(a, "pipeline_round", None)
         if expected_round is not None and (
                 expected_round != len(meta.get("rounds") or [])
@@ -1219,7 +1540,8 @@ def cmd_continue(a) -> int:
         meta["verdict"] = None
         meta["review"] = None
         meta["result"] = None
-        meta.update(pid=None, pgid=None, process_started=None, started=None, settled=None)
+        meta["confirmation"] = None
+        meta.update(pid=None, pgid=None, process_started=None, started=None, settled=None, watcher_pid=None)
         meta.pop("verification_pid", None)
         save_meta(d, meta)
         try:
@@ -1254,6 +1576,9 @@ def summarize(d: Path, meta: dict) -> dict:
         "session_id": meta.get("session_id"),
         "rounds": rounds,
         "verdict": meta.get("verdict"),
+        "confirmation": meta.get("confirmation"),
+        "pinned": bool(meta.get("pinned")), "archived": bool(meta.get("archived")),
+        "retired": bool(meta.get("retired")),
         "result_preview": (meta.get("result") or {}).get("preview"),
         "dir": str(d),
     }
@@ -1277,6 +1602,8 @@ def cmd_list(a) -> int:
         except SystemExit:
             continue
         if a.state and meta.get("state") not in a.state.split(","):
+            continue
+        if meta.get("archived") and not getattr(a, "all", False):
             continue
         if a.owner and meta.get("owner") != a.owner:
             continue
@@ -1977,6 +2304,8 @@ def cmd_dashboard(a) -> int:
             m = load_meta(d)
         except SystemExit:
             continue
+        if m.get("archived"):
+            continue
         items.append((d, m))
     items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
     if a.limit:
@@ -2093,17 +2422,15 @@ def notice_stats(h: Path) -> tuple[int, dict[str, int], dict[str, int]]:
     by_owner: dict[str, int] = {}
     by_job: dict[str, int] = {}
     for p in (h / "notices").glob("*.jsonl"):
-        n = 0
         for row in read_jsonl(p):
             if row.get("read"):
                 continue
-            n += 1
+            owner = row.get("owner") or p.stem
+            by_owner[owner] = by_owner.get(owner, 0) + 1
+            total += 1
             j = row.get("job")
             if j:
                 by_job[j] = by_job.get(j, 0) + 1
-        if n:
-            by_owner[p.stem] = n
-            total += n
     return total, by_owner, by_job
 
 
@@ -2224,7 +2551,7 @@ def auto_tier(task: str) -> tuple[str, str, str]:
 def _owner_match(candidate: str | None, wanted: str | None) -> bool:
     if not candidate or not wanted:
         return False
-    return candidate == wanted or candidate.endswith(wanted) or wanted.endswith(candidate)
+    return candidate == wanted
 
 
 def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
@@ -2233,8 +2560,6 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
     mine = 0
     if owner:
         mine = sum(n for k, n in unread_by_owner.items() if _owner_match(k, owner))
-        unread_by_job = {j: n for j, n in unread_by_job.items()
-                         if any(_owner_match(k, owner) for k in unread_by_owner)}
     items = []
     for d in (h / "jobs").iterdir():
         if not d.is_dir() or not (d / "meta.json").exists():
@@ -2242,6 +2567,8 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
         try:
             m = load_meta(d)
         except SystemExit:
+            continue
+        if m.get("archived") or (owner and not _owner_match(m.get("owner"), owner)):
             continue
         items.append((d, m))
     items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
@@ -2268,6 +2595,7 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
             "alive": job_alive(m.get("pid")) if state == "running" else None,
             "dir": str(d), "logs": logs, "settled": m.get("settled"),
             "unread": unread_by_job.get(m["job"], 0),
+            "pinned": bool(m.get("pinned")), "confirmed": bool(m.get("confirmation")),
         })
     counts = {
         "running": sum(1 for j in jobs if j["state"] == "running"),
@@ -2279,7 +2607,8 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
     }
     return {"ok": True, "ts": now(), "home": str(h), "counts": counts,
             "unread": {"total": mine if owner else unread_total,
-                       "globalTotal": unread_total, "byOwner": unread_by_owner,
+                       "globalTotal": mine if owner else unread_total,
+                       "byOwner": {owner: mine} if owner else unread_by_owner,
                        "owner": owner}, "jobs": jobs}
 
 
@@ -2403,6 +2732,16 @@ def cmd__serve(a) -> int:
                 owner = (qs.get("owner") or [None])[0]
                 body = json.dumps(build_overview(h, owner=owner), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
+                return
+            if path == "/events.json":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    result = event_page(h, int((qs.get("cursor") or ["0"])[0]),
+                                        int((qs.get("limit") or ["100"])[0]),
+                                        (qs.get("job") or [None])[0], (qs.get("owner") or [None])[0])
+                    self._send(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                except ValueError as error:
+                    self._send(400, json.dumps({"error": str(error)}).encode(), "application/json")
                 return
             if path in ("/", "/dashboard.html", "/index.html"):
                 f = h / "dashboard.html"
@@ -2546,11 +2885,11 @@ def _spawn_bg(h: Path, argv: list[str], log_path: Path) -> int:
 
 
 def cmd_review(a) -> int:
-    """让更聪明的引擎（默认 codex）对某个 job 的改动做只读审查。"""
+    """默认 dsh 只读审查，其他引擎须显式指定。"""
     h = home(a)
     d = job_dir(h, a.job)
     if getattr(a, "bg", False):
-        argv = ["review", a.job, "--agent", a.agent or "codex"]
+        argv = ["review", a.job, "--agent", a.agent or "dsh"]
         if a.prompt:
             argv += ["--prompt", a.prompt]
         pid = _spawn_bg(h, argv, d / "review.log")
@@ -2559,7 +2898,7 @@ def cmd_review(a) -> int:
                          ensure_ascii=False))
         return 0
     m = load_meta(d)
-    agent = a.agent or "codex"
+    agent = a.agent or "dsh"
     goal = (m.get("task") or "")[:1800]
     gate = m.get("verify_cmd") or "（未定义）"
     if a.prompt:
@@ -2600,21 +2939,21 @@ def cmd_review(a) -> int:
 
 
 def cmd_plan(a) -> int:
-    """让更聪明的引擎（默认 codex）产出实施计划（只读，不写业务代码）。"""
+    """默认 dsh 产出只读实施计划，其他引擎须显式指定。"""
     h = home(a)
     if getattr(a, "bg", False):
         plans = h / "plans"
         plans.mkdir(exist_ok=True)
         out = Path(a.out).expanduser() if a.out else plans / f"{time.strftime('%Y%m%d-%H%M%S')}-plan.md"
-        argv = ["plan", a.goal, "--agent", a.agent or "codex", "--out", str(out)]
+        argv = ["plan", a.goal, "--agent", a.agent or "dsh", "--out", str(out)]
         if a.cwd:
             argv += ["--cwd", a.cwd]
         pid = _spawn_bg(h, argv, Path(str(out) + ".log"))
-        print(json.dumps({"plan": str(out), "engine": a.agent or "codex", "state": "running", "pid": pid},
+        print(json.dumps({"plan": str(out), "engine": a.agent or "dsh", "state": "running", "pid": pid},
                          ensure_ascii=False))
         return 0
     cwd = str(Path(a.cwd or os.getcwd()).expanduser().resolve())
-    agent = a.agent or "codex"
+    agent = a.agent or "dsh"
     prompt = a.prompt or (
         "你是架构规划者，只读不改，先读必要文件确认真实现状再动笔。\n"
         f"仓库：{cwd}\n\n目标：\n{a.goal}\n\n"
@@ -2646,8 +2985,8 @@ def cmd_plan(a) -> int:
 # ---------------------------------------------------------------- agent（事件消费者：settle → review → continue）
 
 PIPELINE_DEFAULTS = {
-    "autoReview": False,           # gate 通过后是否自动跑 codex 审查（有 token 成本，默认关）
-    "reviewAgent": "codex",
+    "autoReview": False,           # gate 通过后是否自动跑审查（有 token 成本，默认关）
+    "reviewAgent": "dsh",
     "autoContinueOnVerifyFail": 1,  # gate 失败自动续跑几次
     "autoContinueOnReviewFail": 1,  # 审查 FAIL 自动续跑几次
     "autoContinueOnStall": 0,       # 卡住自动续跑几次（0=只告警）
@@ -2677,7 +3016,7 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     if not (d / "meta.json").exists():
         return False
     m = load_meta(d)
-    if m.get("state") in ("queued", "running", "canceled"):
+    if m.get("state") in ("queued", "running", "canceled") or m.get("retired"):
         registry(h, "pipeline_skip", m, reason=f"{reason}: worker is active or canceled")
         return False
     rounds = len(m.get("rounds") or [])
@@ -2803,7 +3142,7 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
 
         # gate 通过 → 自动审查（幂等：已有 review 就跳过）
         if cfg.get("autoReview") and verdict == "pass" and not m.get("review"):
-            agent = cfg.get("reviewAgent") or "codex"
+            agent = cfg.get("reviewAgent") or "dsh"
             registry(h, "pipeline_review_start", m, agent=agent)
             class R:
                 pass
@@ -2823,7 +3162,7 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
                 if rf.exists():
                     body = brief(rf.read_text("utf-8", errors="replace").split("---")[-1], 1200)
                 _continue_job(h, job,
-                              f"codex 审查未通过（VERDICT: FAIL），请按下面问题逐条修复后只回复 DONE。\n\n{body}",
+                              f"审查未通过（VERDICT: FAIL），请按下面问题逐条修复后只回复 DONE。\n\n{body}",
                               "review_fail")
             else:
                 emit_notice(h, d, load_meta(d))
@@ -2966,16 +3305,20 @@ def cmd_prune(a) -> int:
     h = home(a)
     cutoff = time.time() - a.days * 86400
     gone = []
+    _, _, unread = notice_stats(h)
     for d in (h / "jobs").iterdir():
         if not d.is_dir():
             continue
-        meta = load_meta(d) if (d / "meta.json").exists() else {}
-        if meta.get("state") == "canceled" or d.stat().st_mtime < cutoff:
-            if a.dry_run:
+        old_enough = d.stat().st_mtime < cutoff
+        with file_lock(d / "job.lock"):
+            meta = load_meta(d) if (d / "meta.json").exists() else {}
+            if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
+                    job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")) or unread.get(meta.get("job")):
+                continue
+            if meta.get("state") == "canceled" or old_enough:
                 gone.append(meta.get("job") or d.name)
-            else:
-                shutil.rmtree(d)
-                gone.append(meta.get("job") or d.name)
+                if not a.dry_run:
+                    shutil.rmtree(d)
     print(json.dumps({"pruned": gone, "dry_run": bool(a.dry_run)}, ensure_ascii=False))
     return 0
 
@@ -3039,6 +3382,155 @@ def cmd_doctor(a) -> int:
     return 0 if ok else 1
 
 
+def request_command(a) -> int:
+    """写前准入。未确定的请求只报告原 job，绝不自动执行第二次。"""
+    request_id = getattr(a, "request_id", None)
+    if not request_id:
+        return a.func(a)
+    if not 1 <= len(request_id) <= 128:
+        die("request ID must contain 1..128 characters")
+    h = home(a)
+    requests = h / "requests"
+    requests.mkdir(exist_ok=True)
+    key = hashlib.sha256(request_id.encode()).hexdigest()
+    path = requests / (key + ".json")
+    payload = {k: v for k, v in vars(a).items() if k not in {"func", "request_id", "home", "quiet"}}
+    if "cwd" in payload:
+        payload["cwd"] = str(Path(a.cwd or os.getcwd()).expanduser().resolve())
+        payload["owner"] = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
+    payload["operation"] = a.func.__name__
+    fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    with file_lock(requests / (key + ".lock")):
+        if path.exists():
+            record = json.loads(path.read_text("utf-8"))
+            if record["fingerprint"] != fingerprint:
+                die("request ID conflict: parameters differ from the original request")
+            d = h / "jobs" / record["job"]
+            meta = load_json(d / "meta.json") or {}
+            print(json.dumps({"job": record["job"], "replayed": True,
+                              "request_status": "complete" if record.get("complete") else "uncertain",
+                              "state": meta.get("state", "unknown"), "round": record["round"],
+                              "current_round": len(meta.get("rounds") or [])}, ensure_ascii=False))
+            return record.get("exit", 3) if record.get("complete") else 3
+        job = a.job or new_job_id()
+        current = load_json(h / "jobs" / job / "meta.json") or {}
+        record = {"fingerprint": fingerprint, "job": job, "created": now(),
+                  "round": len(current.get("rounds") or []) + 1, "complete": False}
+        write_atomic(path, json.dumps(record))
+        a.job = job
+    try:
+        code = a.func(a)
+    except BaseException:
+        # 进程可能已经派出；保留 uncertain，交由 status / events 判定。
+        raise
+    with file_lock(requests / (key + ".lock")):
+        record.update(complete=True, exit=code, ended=now())
+        write_atomic(path, json.dumps(record))
+    return code
+
+
+def event_page(h: Path, cursor: int = 0, limit: int = 100, job=None, owner=None) -> dict:
+    if cursor < 0 or not 1 <= limit <= 500:
+        raise ValueError("cursor must be nonnegative; limit must be 1..500")
+    path = h / "registry.jsonl"
+    size = path.stat().st_size if path.exists() else 0
+    if cursor > size:
+        raise ValueError("event history was truncated; choose a new cursor explicitly")
+    events, scanned = [], 0
+    if not path.exists():
+        return {"events": [], "cursor": 0, "has_more": False}
+    with path.open("rb") as stream:
+        if cursor:
+            stream.seek(cursor - 1)
+            if stream.read(1) != b"\n":
+                raise ValueError("cursor must point to an event boundary")
+        stream.seek(cursor)
+        while len(events) < limit and scanned < 1000:
+            start = stream.tell()
+            line = stream.readline(1024 * 1024 + 1)
+            if len(line) > 1024 * 1024:
+                raise ValueError("event exceeds 1 MiB")
+            if not line.endswith(b"\n"):
+                break
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError("event is not an object")
+            except (ValueError, UnicodeError) as error:
+                raise ValueError(f"invalid event at byte {start}: {error}")
+            cursor = stream.tell()
+            scanned += 1
+            if (not job or event.get("job") == job) and (not owner or event.get("owner") == owner):
+                events.append(event)
+    return {"events": events, "cursor": cursor, "has_more": cursor < size}
+
+
+def cmd_events(a) -> int:
+    result = event_page(home(a), a.cursor, a.limit, a.job, a.owner)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_admin(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        key = {"pin": "pinned", "unpin": "pinned", "archive": "archived",
+               "unarchive": "archived", "retire": "retired", "unretire": "retired"}[a.action]
+        if key in {"archived", "retired"} and (meta.get("state") in ("queued", "running") or job_alive(meta.get("verification_pid"))):
+            die("archive / retire require a terminal job")
+        meta[key] = not a.action.startswith("un")
+        save_meta(d, meta)
+        registry(h, "admin", meta, action=a.action)
+    print(json.dumps({"job": a.job, key: meta[key]}))
+    return 0
+
+
+def cmd_confirm(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        receipt = load_json(d / "verdict.json") or {}
+        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
+            die("confirmation requires passing verification and no failed review")
+        if receipt.get("verdict") != "pass" or receipt.get("expect") != (meta.get("expect") or []) or receipt.get("workspace") != workspace_evidence(meta["cwd"], h, meta.get("expect") or []) or receipt.get("cmd") != meta.get("verify_cmd"):
+            die("verification receipt is stale; rerun verify before confirming")
+        meta["confirmation"] = {"at": now(), "note": a.note,
+                                "round": len(meta.get("rounds") or []), "workspace": receipt["workspace"]}
+        save_meta(d, meta)
+        registry(h, "confirm", meta)
+    print(json.dumps({"job": a.job, "confirmed": True}))
+    return 0
+
+
+def cmd_metrics(a) -> int:
+    h = home(a)
+    records = [load_json(d / "meta.json") for d in (h / "jobs").iterdir() if d.is_dir()]
+    records = [m for m in records if m and (not a.owner or m.get("owner") == a.owner)]
+    terminal = [m for m in records if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid"))]
+    checked = [m for m in terminal if (m.get("verdict") or {}).get("verdict") in ("pass", "fail")]
+    passed = [m for m in checked if m["verdict"]["verdict"] == "pass"]
+    durations = []
+    for meta in terminal:
+        try:
+            ended = (meta.get("verdict") or {}).get("ended") or meta["settled"]
+            duration = (datetime.fromisoformat(ended) - datetime.fromisoformat(meta["created"])).total_seconds()
+            if duration >= 0:
+                durations.append(duration)
+        except (KeyError, TypeError, ValueError):
+            pass
+    print(json.dumps({"jobs": len(records), "terminal": len(terminal), "verified": len(passed),
+                      "verification_coverage": len(checked) / len(terminal) if terminal else None,
+                      "pass_rate": len(passed) / len(checked) if checked else None,
+                      "first_round_passed": sum(len(m.get("rounds") or []) == 1 for m in passed),
+                      "confirmed": sum(bool(m.get("confirmation")) for m in terminal),
+                      "median_seconds": statistics.median(durations) if durations else None,
+                      "duration_samples": len(durations), "tokens": None, "cost": None}, ensure_ascii=False, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------- CLI
 
 def main(argv: list[str]) -> int:
@@ -3050,6 +3542,23 @@ def main(argv: list[str]) -> int:
         sp = sub.add_parser(name, help=help_)
         sp.set_defaults(func=fn)
         return sp
+
+    def positive(value):
+        number = int(value)
+        if number <= 0:
+            raise argparse.ArgumentTypeError("must be positive")
+        return number
+
+    def work_options(sp):
+        sp.add_argument("--baseline", action="store_true", help="开工前运行同一 gate，比较既有与新增失败")
+        sp.add_argument("--allow-preexisting", action="store_true", help="允许仅包含可识别既有失败的 gate 通过（须 --baseline）")
+        sp.add_argument("--snapshot", action="store_true", help="保存开工文件快照，用于 diff / restore")
+        sp.add_argument("--scope", action="append", default=None, help="允许变更的相对路径 glob，可重复；隐含快照")
+        sp.add_argument("--snapshot-max-mb", type=positive, default=100)
+        sp.add_argument("--snapshot-max-files", type=positive, default=10000)
+        sp.add_argument("--strict-tests", action="store_true", help="拒绝复合 shell 测试命令和缩小测试范围的参数")
+        sp.add_argument("--exclusive", action="store_true", help="同 SW_HOME、同 cwd 任务串行，包含基线和 gate")
+        sp.add_argument("--request-id", default=None, help="持久化请求去重；不确定的重试返回原 job，不再次执行")
 
     sp = add("dispatch", cmd_dispatch, "派发一个 worker（后台 dsh headless 进程 + Registry 登记）")
     sp.add_argument("task", help="worker 任务文本")
@@ -3066,6 +3575,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--expect", action="append", default=None, help="验收产物 glob，可重复")
     sp.add_argument("--protect-tests", action="store_true", help="保存开工测试基线，验收时审计删除、断言减少与跳过标记")
     sp.add_argument("--timeout", type=int, default=0, help="worker 超时秒数（0=不限）")
+    work_options(sp)
 
     sp = add("run", cmd_run, "前台跑 worker（放进 dsh 后台 job：面板可见 + 完成自动通知 + job_output 取结果）")
     sp.add_argument("task", help="worker 任务文本")
@@ -3087,6 +3597,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--protect-tests", action="store_true", help="保存开工测试基线并审计测试改弱")
     sp.add_argument("--timeout", type=int, default=0)
     sp.add_argument("--quiet", action="store_true", help="不把 worker 的实时动静打到 stdout")
+    work_options(sp)
 
     sp = add("_run", cmd__run, "(内部) 启动器：跑一轮 headless")
     sp.add_argument("--job", required=True)
@@ -3094,6 +3605,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--session-id", default=None)
 
     sp = add("list", cmd_list, "列出 job")
+    sp.add_argument("--all", action="store_true", help="包含已归档任务")
     sp.add_argument("--state", default=None)
     sp.add_argument("--owner", default=None)
     sp.add_argument("--limit", type=int, default=30)
@@ -3112,6 +3624,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--timeout", type=int, default=0)
 
     sp = add("inbox", cmd_inbox, "读完成通知（--mode followup|inject，--ack 标记已读）")
+    sp.add_argument("--ack-id", action="append", default=None, help="仅确认指定稳定通知 ID，可重复")
     sp.add_argument("--owner", default=None)
     sp.add_argument("--mode", choices=["followup", "inject"], default=None)
     sp.add_argument("--peek", action="store_true")
@@ -3126,6 +3639,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--target", default=None)
 
     sp = add("continue", cmd_continue, "用 Worker session ID 续跑（验收失败补救）")
+    sp.add_argument("--request-id", default=None)
     sp.add_argument("job")
     sp.add_argument("message")
     sp.add_argument("--session-id", default=None)
@@ -3137,6 +3651,30 @@ def main(argv: list[str]) -> int:
     verify_mode = sp.add_mutually_exclusive_group()
     verify_mode.add_argument("--check", action="store_true", help="只检查已通过验收的代码和产物指纹是否仍有效，不执行 gate")
     verify_mode.add_argument("--allow-test-changes", action="store_true", help="本次验收认可测试审计告警，并在证据中记录")
+
+    sp = add("diff", cmd_diff, "对照开工快照列出新增、修改、删除及范围外文件")
+    sp.add_argument("job")
+
+    sp = add("restore", cmd_restore, "预览恢复开工快照；--apply 先备份再恢复，拒绝覆盖交付后的改动")
+    sp.add_argument("job")
+    sp.add_argument("--apply", action="store_true")
+
+    sp = add("confirm", cmd_confirm, "通过验收和文件指纹检查后，记录显式收尾结论")
+    sp.add_argument("job")
+    sp.add_argument("--note", default="")
+
+    sp = add("events", cmd_events, "按字节游标分页读取生命周期事件，不修改消费者游标")
+    sp.add_argument("job", nargs="?", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--cursor", type=int, default=0)
+    sp.add_argument("--limit", type=int, default=100)
+
+    sp = add("admin", cmd_admin, "固定、归档、退役及逆操作；保留会话文件")
+    sp.add_argument("job")
+    sp.add_argument("action", choices=["pin", "unpin", "archive", "unarchive", "retire", "unretire"])
+
+    sp = add("metrics", cmd_metrics, "任务验收覆盖率、通过率与耗时；缺失用量保持 unknown")
+    sp.add_argument("--owner", default=None)
 
     sp = add("dashboard", cmd_dashboard, "生成 HTML 看板（浏览器/dsh 侧栏直接看所有 worker）")
     sp.add_argument("--out", default=None, help="输出路径，默认 $SW_HOME/dashboard.html")
@@ -3170,15 +3708,15 @@ def main(argv: list[str]) -> int:
     sp = add("models", cmd_models, "列出 worker 可用的 provider/模型与凭据状态")
     sp.add_argument("--json", action="store_true")
 
-    sp = add("review", cmd_review, "用 codex/claude 对某个 job 的改动做只读审查")
+    sp = add("review", cmd_review, "只读审查某个 job 的改动（默认 dsh）")
     sp.add_argument("job")
-    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default="codex")
+    sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default="dsh")
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None)
     sp.add_argument("--prompt", default=None, help="覆盖默认审查提示")
     sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐：审查常要 1-3 分钟）")
 
-    sp = add("plan", cmd_plan, "用 codex/claude 做规划，产出计划文档")
+    sp = add("plan", cmd_plan, "只读规划，产出计划文档（默认 dsh）")
     sp.add_argument("goal")
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default=None)
@@ -3214,7 +3752,7 @@ def main(argv: list[str]) -> int:
     add("doctor", cmd_doctor, "环境自检")
 
     a = p.parse_args(argv)
-    return a.func(a)
+    return request_command(a)
 
 
 if __name__ == "__main__":
@@ -3222,3 +3760,5 @@ if __name__ == "__main__":
         raise SystemExit(main(sys.argv[1:]))
     except KeyboardInterrupt:
         raise SystemExit(130)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        die(str(error))

@@ -17,7 +17,7 @@ the session, but invisible to the panel and silent on completion unless you atta
 
 **Why is dsh the default engine instead of codex?**
 Codex is sharper but expensive and slow (20–60k input tokens per turn). Default dsh keeps cost low;
-use `--agent codex` for hard work, and `sw plan` / `sw review` (codex, read-only) for thinking.
+use `--agent codex` for hard work, and `sw plan` / `sw review` (default dsh, read-only, with `--bg`) for thinking.
 
 **What should a gate be?**
 A re-runnable command, not prose: `pytest -q`, `pnpm test -- date`, `bash tests/smoke.sh`,

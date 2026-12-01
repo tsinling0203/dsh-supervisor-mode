@@ -28,6 +28,13 @@ sw run "在 src/utils/date.ts 里改用 IANA 时区，跑通 tests，只回复 D
 | `--verify "<cmd>"` | 验收 gate（可复跑命令）；settled 后自动执行 |
 | `--expect <glob>` | 产物 glob，可重复；与 gate 共同决定 `verdict` |
 | `--protect-tests` | 开工前保存测试结构基线；验收时检查测试删除、断言减少、新增 skip/only/todo |
+| `--baseline` | worker 启动前运行同一 gate，保存真实退出码、失败用例身份与日志；隐含文件快照 |
+| `--allow-preexisting` | 仅配合 `--baseline`；明确允许已识别的既有失败通过，保留非零退出码 |
+| `--snapshot` / `--scope <glob>` | 保存开工文件；scope 可重复，范围外变化使验收失败（即使没有 gate） |
+| `--snapshot-max-mb` / `--snapshot-max-files` | 快照上限，默认 100 MB / 10000 文件，超限在 worker 开工前失败 |
+| `--strict-tests` | 拒绝复合 shell 命令及常见缩小测试范围的参数；可与 `--protect-tests` 合用 |
+| `--exclusive` | 相同 SW_HOME 和 cwd 的参与任务串行，包含开工基线和自动 gate；排队可取消 |
+| `--request-id <id>` | run / dispatch 请求去重；相同参数复用原 job，冲突拒绝，不确定结果返回 exit 3 |
 | `--timeout <sec>` | worker 超时（0 = 不限） |
 | `--agent dsh\|codex\|claude\|opencode` | 执行引擎，默认 dsh |
 | `--provider deepseek\|qwen\|opencode\|codex` | 用哪条额度（自动生成 overlay） |
@@ -103,6 +110,55 @@ sw 自身状态目录排除在外。链接指向的外部内容不会递归记�
 验收要求 worker 已结束；验收运行期间禁止续跑，`sw wait` 会等待自动 gate 完成。
 续跑会清空上一轮验收、审查和结果，避免沿用旧结论。
 
+### 开工基线、范围与恢复
+
+```bash
+sw run "修复日期转换，只改 src/date.py 和 tests/test_date.py" --cwd ~/code/proj \
+  --verify "python3 -m unittest discover -s tests" --baseline --protect-tests \
+  --scope "src/date.py" --scope "tests/test_date.py" --exclusive --request-id date-fix-1
+sw diff <job>
+sw restore <job>                  # 只预览
+sw restore <job> --apply          # 先备份，再恢复记录交付时发生变化的文件
+sw confirm <job> --note "已检查结果与差异"
+```
+
+`--baseline` 在实际 cwd 中先运行测试，首次执行会比普通派发多一次 gate；这是可选的，命令自身的副作用也会发生。
+快照随后保存，保留开工时的未提交内容。各轮续跑沿用同一开工基线。
+比较识别 pytest、unittest、Go 与 TAP 的部分失败身份，不比较断言错误的语义。
+默认非零 gate 仍失败；显式 `--allow-preexisting` 才能认可同一命令下只有已识别既有失败的结果。
+无法解析、输出过大导致身份不完整、超时或命令变更都不会被当作既有失败放行。
+完整日志位于 `baseline-gate/` 和 `verify-logs/`，凭据保留真实退出码和比较明细。
+
+文件快照、diff 与 scope 使用 Git 跟踪及未忽略文件；普通目录跳过依赖和缓存，不处理 Git 子模块内容。
+`--scope` 对相对路径按 Python fnmatch 匹配，`*` 可匹配路径分隔符；忽略文件不在范围审计中。
+快照不复制符号链接指向的外部内容。`restore` 只处理记录交付时的新增/修改/删除，检查文件指纹和快照完整性，拒绝覆盖交付后再次修改的文件。
+预览 `diff` 不刷新恢复依据；恢复备份保存在 job 目录的 `restore-backup-*`，多文件恢复不具备事务原子性。
+恢复清空验收、审查和收尾确认，需要重新验收；Git HEAD 和提交历史不回退。
+
+`--exclusive` 仅协调同一状态根目录下也使用该选项的任务；不是操作系统沙箱，不能防止编辑器和其他程序写入。
+`confirm` 是可选的显式收尾记录，要求新鲜的通过凭据和没有失败/错误审查。它不替代请求者判断，也不认证操作者身份。
+
+### 请求、通知与生命周期
+
+`run` / `dispatch` / `continue` 支持 `--request-id`（1–128 字符）。重试必须保留原参数和 cwd。
+准入记录先落盘再执行；进程中断或尚未完成时返回原 job、`request_status=uncertain`、exit 3，不会再次启动 worker。
+此时使用 `status`、`wait` 或 `events` 核实；新 request ID 表示新的副作用请求，不能用来盲目重试。
+`dispatch` 返回 queued 代表已派发，完成状态仍由 wait/status 确认。
+
+| 命令 | 说明 |
+|---|---|
+| `sw events [job] [--owner ID] [--cursor 0] [--limit 100]` | 生命周期事件分页；最多 500 条、扫描最多 1000 行；返回下一字节游标，半行等待补齐，截断/损坏明确报错 |
+| `sw inbox --owner ID --ack-id ID` | 按稳定通知 ID 确认，可重复；`--ack` 仍可确认本次选中的全部通知 |
+| `sw admin <job> pin\|unpin` | 固定记录，保护其不被 prune 删除 |
+| `sw admin <job> archive\|unarchive` | 终态任务从默认 list 和看板隐藏/恢复，`list --all` 可查看 |
+| `sw admin <job> retire\|unretire` | 禁止/恢复后续续跑，保留原生会话 |
+| `sw metrics [--owner ID]` | 验收覆盖率、通过率、首轮通过任务数、含验收的耗时中位数及样本数；缺失 Token / 费用为 null |
+
+通知按 job、owner、轮次和结论生成稳定 ID，重复收尾与补发不会生成相同通知；明确的新验收结论可产生新通知。
+读写和确认共享文件锁；旧通知的 `read` 标志继续兼容，未携带 ID 的旧通知可使用 `--ack`。
+`/events.json?job=...&owner=...&cursor=0&limit=100` 提供同样的只读查询，不改变 agent 游标。
+字节游标只对未截断的追加日志有效，不跨压缩；owner 精确筛选不构成本地 HTTP 认证。
+
 ---
 
 ## 引擎与额度
@@ -157,8 +213,8 @@ pipeline 规则（`sw config set pipeline.*`）：
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `autoReview` | `false` | gate 通过后自动跑 codex 审查 |
-| `reviewAgent` | `codex` | 审查引擎 |
+| `autoReview` | `false` | gate 通过后自动跑审查 |
+| `reviewAgent` | `dsh` | 审查引擎，其他引擎须显式配置 |
 | `autoContinueOnVerifyFail` | `1` | gate 失败自动续跑次数 |
 | `autoContinueOnReviewFail` | `1` | 审查失败自动续跑次数 |
 | `autoContinueOnStall` | `0` | 卡住自动续跑次数 |
@@ -177,7 +233,7 @@ pipeline 规则（`sw config set pipeline.*`）：
 | `sw doctor` | 自检：dsh / profile / worker patch / 凭据 / registry |
 | `sw cancel <job>` | 终止 worker 进程组 |
 | `sw reap` | 收尾「进程已死但状态还是 running」的 job |
-| `sw prune [--days 7] [--dry-run]` | 清理 canceled / 超龄 job |
+| `sw prune [--days 7] [--dry-run]` | 清理 canceled / 超龄终态 job；保护活跃、验收中、执行器未退出、固定及未读通知记录 |
 
 POSIX 上新 worker 使用独立进程组，取消和超时先发 TERM，等待最多 2 秒后发 KILL。
 记录的 PID 启动标识不匹配时拒绝发送信号。旧任务缺少独立进程组记录时仅终止其 PID，避免误杀主会话。
@@ -194,3 +250,6 @@ POSIX 上新 worker 使用独立进程组，取消和超时先发 TERM，等待�
 | `sw review` | verdict=pass | fail / error |
 | `sw wait` | 全部 settled 且非 fail | 有失败或验收失败 |
 | `sw doctor` | 环境就绪 | 缺 dsh 或凭据 |
+
+带 `--request-id` 的重试若结果不确定，退出码为 **3**，表示需要观察原任务，不表示任务失败或可以重启。
+完整的来源能力、已集成范围与暂缓项见[参考项目集成记录](reference-integration.md)。

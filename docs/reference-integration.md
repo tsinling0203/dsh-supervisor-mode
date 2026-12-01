@@ -1,0 +1,45 @@
+# 参考项目能力对照与集成记录
+
+[English](reference-integration.en.md) · [命令参考](COMMANDS.md)
+
+研究日期：2026-12-01。对照的是本机克隆的固定版本，结论不代表上游今后的版本。
+
+- [dsh-task-suite](https://github.com/qiqll/dsh-task-suite/tree/15f3e1af1f49db94a3fa22ed971b1bbd74d81ed5)：重点阅读 `lib/verify.js`、`filesnapshot.js`、`accept.js`、任务池与循环接口。
+- [harness-supervisor](https://github.com/Chenpi-Sakura/harness-supervisor/tree/b67ab392e5e8a08f46d4d727a2aaa2708772d5e7)：重点阅读生命周期、事件、请求幂等、通知、结构化结果和维护接口。
+
+本项目按 Python 3.9 / 标准库约束重新实现适合单个 worker 生命周期的部分。来源和 MIT 许可见 [NOTICE](../NOTICE.md)。
+
+| 来源能力 | 集成情况 | 本项目入口与边界 |
+|---|---|---|
+| 测试改弱审计 | 已集成并扩展 | `--protect-tests`：用例删除、断言减少、skip/only/todo、注释断言、测试配置过滤；启发式告警，允许单次明确认可 |
+| 机器验收、产物检查 | 已有并增强 | `--verify` / `--expect`；SHA-256 凭据与 `verify --check` |
+| 开工前后测试比较 | 已集成 | `--baseline` 在 worker 启动前运行同一 gate；识别 pytest / unittest / Go / TAP 的部分失败身份 |
+| 既有失败与新增失败分开 | 已集成 | 默认任何非零 gate 仍失败；只有显式 `--allow-preexisting` 才认可已识别的既有失败，保留真实退出码；未知格式、超时、命令改变不放行 |
+| 测试命令范围约束 | 部分采用 | `--strict-tests` 拒绝 shell 组合和常见缩小范围参数；不推测不同 runner 的路径覆盖率 |
+| Git / 普通目录文件快照 | 已集成 | `--snapshot` 保存开工时的实际文件，包括未提交内容；Git 遵循 ignore，无 Git 也可运行；默认上限 100 MB / 10000 文件 |
+| 文件变更与范围审计 | 已集成 | `diff` 显示新增、修改、删除；`--scope` 的范围外变化阻止通过，忽略文件与依赖缓存不在审计范围 |
+| 回滚 | 已集成显式恢复 | `restore` 默认预览，`--apply` 先备份；只恢复记录交付时发生变化的文件，拒绝覆盖之后的编辑，不自动 reset Git |
+| 同工作目录单任务执行 | 已集成为可选机制 | 所有相关任务加 `--exclusive`；相同 SW_HOME 与 cwd 的 worker、开工基线、自动 gate 串行；不协调外部编辑器和其他 SW_HOME |
+| 人工最后确认 | 已集成显式收尾记录 | `confirm --note` 先检查验收、审查与文件指纹；不增加必经状态，也不把命令调用者身份当作人工认证 |
+| 事件重启恢复、完整行提交 | 已集成 | `agent.offset`、消费者锁、失败重试、轮次守卫；首次启动跳过历史 |
+| 有界增量生命周期查询 | 已集成 | `events --cursor --limit` 与 `/events.json`；字节游标独立于消费者，日志被截断时明确报错；不提供日志压缩后的游标连续性 |
+| 请求幂等与结果不确定性 | 已集成 | `run` / `dispatch` / `continue --request-id`，先持久化准入再执行；冲突拒绝，不确定时 exit 3，保留原 job，不盲目重启 |
+| 持久化通知、稳定 ID、确认 | 已集成 | 相同轮次与结论的通知去重，`inbox --ack-id` 幂等确认，读写锁防止确认时丢失新通知；不增加外部消息发送 |
+| pin / archive / retire / prune | 已集成 | `admin` 可逆管理；清理保护运行、验收、执行器、固定及未读通知任务；原生会话文件保留 |
+| 会话归属 | 已修正 | overview 的任务与通知按 owner 精确筛选；不把后缀相似的 ID 当作同一会话；本地 HTTP 仍无认证 |
+| 任务度量 | 已集成基础统计 | `metrics` 给出验收覆盖率、通过率、首轮通过任务数和耗时样本；不采集费用，缺失 Token 保持 null |
+| 原生会话续跑 | 已有 | 继续沿用各 CLI 支持的 session/thread；不伪造进程接管或 ACP 支持 |
+| 取消、超时、PID 身份检查 | 已集成并扩展 | worker 和 gate 的独立进程组；TERM 后 KILL；旧任务兼容 PID 终止；Windows 尚未实测 |
+
+以下能力保留为独立扩展，当前没有移植；不能称为已经吸收了两个项目的全部功能。
+
+| 能力 | 当前决定与原因 |
+|---|---|
+| Markdown 优先级任务池、依赖调度、P0 抢占、DAG 集成门 | 保持现有单 job CLI；多任务编排已有独立 `supervised-workers` 协议，避免引入另一套任务状态机 |
+| 为每个任务自动建立工作树、自动合并与提交归属规则 | 不强制修改用户 Git 组织；当前使用实际开工文件快照与可选串行，独立 cwd 仍可由调用者提供 |
+| MCP / IPC daemon、RPC / ACP、运行中 steer、权限问答 | 需要新的运行时适配与宿主联调；当前 stdout JSON CLI 不能宣称具备这些交互能力 |
+| 外部 thread 唤醒与跨宿主通知路由 | 沿用 DSH 后台 job 与本地 inbox；不引入未经实测的主会话唤醒路径 |
+| 结构化多轮实验结果、外部长作业附件、Token 来源度量 | 属于新的业务数据契约；当前保存真实执行结果、gate 与文件证据，保留后续扩展空间 |
+| 稀疏索引、事件压缩、分页 Web 工作台 | 当前新增有界拉取；继续保留完整追加日志，后续根据实际数据量再引入存储索引与独立前端 |
+
+验证分两层：离线套件使用真实 CLI、临时目录和本地模拟 dsh，覆盖失败、恢复和并发；真实 DSH 文件任务单独记录结果。2026-12-01 的真实任务遇到 OpenCode Go 月额度 429，执行结果为 error、gate 为 fail，因此没有把该次运行计为真实模型验收通过。

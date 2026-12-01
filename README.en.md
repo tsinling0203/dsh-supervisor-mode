@@ -31,6 +31,10 @@ See the [architecture guide](docs/architecture.en.md) for component responsibili
 - **Evidence and test protection.** `sw verify JOB_ID --check` detects workspace and artifact changes since verification. Add `--protect-tests` when dispatching to audit removed tests, fewer assertions and skip markers. See [commands](docs/COMMANDS.en.md#verify--repair).
 - **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.
 - **Visible progress.** The Workers panel, HTML dashboard, and `sw brief` show task status, elapsed time, and recent activity.
+- **Baseline and scope.** `--baseline` compares starting tests, `--snapshot` preserves actual files, and `--scope` checks changes; `diff` and explicit `restore` inspect and recover delivery changes.
+- **Long task management.** Optional workspace serialization, request deduplication, stable notice acknowledgements, pin/archive/retire and task metrics.
+
+The [reference capability comparison](docs/reference-integration.en.md) records adopted features, validation limits and deferred work.
 
 ## Install
 
@@ -140,7 +144,7 @@ sw continue JOB_ID "hello.txt should contain hello. Correct it and run verificat
 | Generate an implementation plan in the background | `sw plan "task goal" --cwd /project/path --bg` |
 | Review task changes in the background | `sw review JOB_ID --bg` |
 
-`sw plan` and `sw review` default to Codex and require its CLI and authentication. Launch both with `--bg`. Results go to a plan file and the task's `review.md`, respectively, with file paths included in the immediate response. Reviews use `VERDICT: PASS/FAIL`.
+`sw plan` and `sw review` default to dsh; choose another engine explicitly with `--agent`. Launch both with `--bg`. Results go to a plan file and the task's `review.md`, respectively, with file paths included in the immediate response. Reviews use `VERDICT: PASS/FAIL`.
 
 See the [command reference](docs/COMMANDS.en.md) for all arguments, notifications, and configuration options. Each subcommand also supports `sw <command> --help`.
 

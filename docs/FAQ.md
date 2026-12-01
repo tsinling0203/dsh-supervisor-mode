@@ -16,7 +16,7 @@ subagent 是同进程子会话，省事但共享宿主：卡死会拖住主会�
 
 **为什么 worker 默认都是 dsh，不自动用 codex？**
 codex 判断力强但贵且慢（gpt-6.1-sol 单轮输入 20–60k token）。默认 dsh 最省；
-需要更强时显式 `--agent codex`，规划/审查用 `sw plan` / `sw review`（默认 codex，只读）。
+需要更强时显式 `--agent codex`，规划/审查用 `sw plan` / `sw review`（默认 dsh，只读，使用 `--bg`）。
 
 **gate 写什么？**
 可复跑的判定命令，不是描述。好例子：

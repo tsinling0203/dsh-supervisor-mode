@@ -31,6 +31,10 @@
 - **验收证据与测试保护**。`sw verify JOB_ID --check` 检查验收后的代码和产物是否变化；派发时加 `--protect-tests`，可审计测试删除、断言减少与跳过标记。详见[命令参考](docs/COMMANDS.md#验收与修复)。
 - **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。
 - **随时查看进度**。Workers 面板、HTML 看板和 `sw brief` 提供任务状态、耗时与最近活动。
+- **基线与范围验收**。`--baseline` 对照开工测试，`--snapshot` 保存实际文件，`--scope` 检查变更范围；`diff` 与 `restore` 支持检查和显式恢复。
+- **长期任务管理**。可选 `--exclusive` 同目录串行、`--request-id` 请求去重、稳定通知确认，以及固定 / 归档 / 退役和任务度量。
+
+参考两个同类项目的[完整能力对照与集成记录](docs/reference-integration.md)列明采用情况、验证边界和暂缓项。
 
 ## 安装
 
@@ -140,7 +144,7 @@ sw continue JOB_ID "hello.txt 的内容应为 hello，请修正后重新验收"
 | 后台生成实施计划 | `sw plan "任务目标" --cwd /项目目录 --bg` |
 | 后台审查任务改动 | `sw review JOB_ID --bg` |
 
-`sw plan` 和 `sw review` 默认使用 Codex，需要相应 CLI 与认证。两者均使用 `--bg` 启动，结果分别写入计划文件和任务目录的 `review.md`，返回值包含文件路径。审查结论使用 `VERDICT: PASS/FAIL`。
+`sw plan` 和 `sw review` 默认使用 dsh，其他引擎通过 `--agent` 显式指定。两者均使用 `--bg` 启动，结果分别写入计划文件和任务目录的 `review.md`，返回值包含文件路径。审查结论使用 `VERDICT: PASS/FAIL`。
 
 全部参数、通知方式和配置项见 [命令参考](docs/COMMANDS.md)。各子命令也可通过 `sw <命令> --help` 查看用法。
 

@@ -22,6 +22,12 @@ sw run "use IANA zones in src/utils/date.ts, pass tests, reply DONE" \
 | `--verify "<cmd>"` | re-runnable gate (runs automatically after settle) |
 | `--expect <glob>` | artifact glob, repeatable |
 | `--protect-tests` | save a test structure baseline before work; audit removed tests, fewer assertions and new skip/only/todo markers |
+| `--baseline` / `--allow-preexisting` | run the gate before work; explicitly allow recognized existing failures only when requested |
+| `--snapshot` / `--scope <glob>` | snapshot actual starting files; repeated scope globs reject changes outside the allowed paths |
+| `--snapshot-max-mb` / `--snapshot-max-files` | limits: 100 MB / 10000 files by default; exceeding them prevents worker launch |
+| `--strict-tests` | reject shell composition and common test selection/ignore flags |
+| `--exclusive` | serialize participating jobs with the same SW_HOME and cwd, including baseline and automatic gates; queued jobs can be canceled |
+| `--request-id <id>` | durable deduplication; replay the original job, reject conflicts, exit 3 when uncertain |
 | `--timeout <sec>` | worker timeout (0 = none) |
 | `--agent dsh\|codex\|claude\|opencode` | engine, default dsh |
 | `--provider deepseek\|qwen\|opencode\|codex\|pro` | quota route (auto-generates an overlay) |
@@ -56,8 +62,8 @@ attach a wake-up job: `sw wait <job> --timeout 3600` with `run_in_background: tr
 | `sw verify <job> --check` | compare the last passing workspace/artifact fingerprint without running the gate; exit 1 if stale |
 | `sw verify <job> --allow-test-changes` | re-run the gate and explicitly accept this run's test audit warnings, recorded in `verdict.json` |
 | `sw continue <job> "<diff>"` | resume worker session/thread, re-run gate after |
-| `sw review <job> [--bg]` | read-only codex review → `review.md` + `VERDICT` |
-| `sw plan "<goal>" [--bg]` | read-only codex plan → `plans/<ts>-plan.md` |
+| `sw review <job> [--bg]` | read-only review (default dsh) → `review.md` + `VERDICT` |
+| `sw plan "<goal>" [--bg]` | read-only plan (default dsh) → `plans/<ts>-plan.md` |
 
 `--bg` returns in ~0.05s and writes the result in the background; without it the command blocks the conversation.
 
@@ -83,6 +89,56 @@ Legacy receipts without fingerprints require fresh verification.
 
 The worker must have settled before verification. Continuing during verification is rejected; `sw wait` includes the automatic gate.
 Each new round clears prior verification, review and result data.
+
+### Baseline, scope and restore
+
+```bash
+sw run "fix date conversion" --cwd ~/code/proj \
+  --verify "python3 -m unittest discover -s tests" --baseline --protect-tests \
+  --scope "src/date.py" --scope "tests/test_date.py" --exclusive --request-id date-fix-1
+sw diff <job>
+sw restore <job>                 # preview
+sw restore <job> --apply         # back up, then restore recorded changes
+sw confirm <job> --note "reviewed results and diff"
+```
+
+Baseline tests run in the actual cwd before the worker, including the command's own side effects.
+The snapshot is captured afterward, preserving dirty starting content. Subsequent rounds retain the original baseline.
+Failure comparison recognizes some pytest, unittest, Go and TAP identities, not assertion semantics.
+A nonzero gate still fails by default. Only `--allow-preexisting` permits identified existing failures for the same command.
+Unknown formats, incomplete failure IDs, timeout and changed commands stay failed. Actual exit codes and details remain in the receipt.
+Full output lives in `baseline-gate/` and `verify-logs/`; responses contain bounded tails.
+
+Snapshots/diff/scope use tracked and unignored Git files, or a plain directory with dependency/cache exclusions. Git submodule contents are unsupported.
+Scope uses Python fnmatch on relative paths; `*` may cross path separators. Ignored files and external symlink content are excluded.
+Restore handles only additions/modifications/deletions recorded at delivery; later edits and changed snapshots are rejected.
+`diff` preview does not refresh the restore checkpoint. Backups are retained under `restore-backup-*`; multi-file restoration is not transactional.
+Restoration clears verification/review/confirmation and leaves Git history and HEAD unchanged.
+Scope violations also block success when no gate is configured.
+
+Exclusive mode coordinates only participating jobs with the same state root, not editors or other processes.
+Confirmation is optional, checks fresh passing evidence and no failed/error review, and does not authenticate a human operator.
+
+### Requests, notifications and retention
+
+Run/dispatch/continue accept request IDs of 1–128 characters. Retry with the same arguments and cwd.
+Admission is persisted before execution. An interrupted or unfinished request replays the original job with `request_status=uncertain` and exit **3**, without launching another worker.
+Inspect status/wait/events before making another side-effect request. Dispatch returning queued means admission, not completion.
+
+| Command | Meaning |
+|---|---|
+| `sw events [job] [--owner ID] [--cursor 0] [--limit 100]` | lifecycle pages, max 500 results / 1000 scanned lines; next byte cursor; partial lines wait, corruption/truncation errors explicitly |
+| `sw inbox --owner ID --ack-id ID` | idempotently acknowledge a stable ID; `--ack` retains bulk acknowledgement |
+| `sw admin <job> pin\|unpin` | protect a record from prune |
+| `sw admin <job> archive\|unarchive` | hide/restore terminal records in default list/dashboard; `list --all` includes archives |
+| `sw admin <job> retire\|unretire` | prevent/allow continuation without deleting native sessions |
+| `sw metrics [--owner ID]` | verification coverage/pass rate, first-round passes, duration median including verification and sample count; unknown tokens/cost are null |
+
+Notice IDs depend on job, owner, round and conclusion. Duplicate cleanup/notify calls deduplicate; a new conclusion can produce a new notice.
+Writers and acknowledgements share a lock. Legacy read flags remain supported; old notices without IDs can use bulk `--ack`.
+`/events.json?job=...&owner=...&cursor=0&limit=100` provides the same read-only query without advancing the agent cursor.
+Byte cursors require an untruncated append log and do not survive compaction. Exact owner filtering is not HTTP authentication.
+Prune protects active, verifying, watched, pinned and unread records. See the [capability comparison](reference-integration.en.md) for adopted and deferred functionality.
 
 ## Engines & quota
 
@@ -114,7 +170,7 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 | `sw patrol start\|stop\|status\|tick` | reconciliation: reap / stall / idle exit |
 | `sw agent start\|stop\|status\|tick` | event consumer: settle→review→continue, quota fallback |
 
-Pipeline keys (`sw config set pipeline.*`): `autoReview` (false), `reviewAgent` (codex),
+Pipeline keys (`sw config set pipeline.*`): `autoReview` (false), `reviewAgent` (dsh),
 `autoContinueOnVerifyFail` (1), `autoContinueOnReviewFail` (1), `autoContinueOnStall` (0), `maxRounds` (3).
 
 The first consumer start skips history at the end of the registry. Restarts retain `agent.offset` and consume events written during downtime.
