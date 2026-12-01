@@ -26,10 +26,12 @@ import glob
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
 import signal
+import socket
 import shlex
 import stat
 import statistics
@@ -548,9 +550,11 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         rec = round_rec(meta, n)
         meta.update(state="settled", outcome="error", settled=now())
         meta["result"] = {"chars": 0, "preview": f"supervisor crash: {e!r}", "file": None}
-        rec.update(exit=None, ended=now(), outcome="error", error=brief(repr(e), 400))
+        execution = load_json(rd / "execution.json") or {}
+        observed_exit = execution.get("exit") if execution.get("state") == "exited" and type(execution.get("exit")) is int else None
+        rec.update(exit=observed_exit, ended=now(), outcome="error", error=brief(repr(e), 400))
         save_meta(d, meta)
-        registry(h, "settle", meta, round=n, exit=None, outcome=meta.get("outcome"), crash=repr(e))
+        registry(h, "settle", meta, round=n, exit=observed_exit, outcome=meta.get("outcome"), crash=repr(e))
         emit_notice(h, d, meta)
         return 1
     finally:
@@ -580,7 +584,13 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
                  f"允许变更：{json.dumps(meta.get('scope') or ['按任务要求'], ensure_ascii=False)}\n"
                  "只在本轮工作目录执行。不要另派 sw job、修改任务池/通知或向主会话注入报告。"
                  "完成后以最终答复交回结果；机器验收和后续调度由 supervisor 负责。\n")
-        (rd / "task.md").write_text(task, "utf-8")
+    task += ("\n\n[SW 结果协议]\n"
+             "以最终答复交回结果，不向主会话注入消息或启动替代会话。"
+             "需要结构化结果时，可选将 JSON 写到环境变量 SW_REPORT_FILE 的路径，"
+             '格式 {"v":1,"summary":"简短结论","items":[{"name":"检查项","status":"passed"}]}，'
+             "status 可选 passed、failed、skipped、unknown。"
+             "报告不超过 8192 字节，细节放产物文件；执行结论由 supervisor 记录，报告不能覆盖退出码。\n")
+    (rd / "task.md").write_text(task, "utf-8")
     ev_path = rd / "events.jsonl"
     err = (rd / "stderr.log").open("w", encoding="utf-8")
     ev_out = ev_path.open("w", encoding="utf-8")
@@ -602,6 +612,8 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         stdin_arg = (rd / "stdin.md").open("r", encoding="utf-8")
     # stdout 直接落文件：子进程（chromium 等）继承 fd 也不会把读循环吊死
     env_worker = agent_env(meta)        # 含 PWD 与引擎专属 env（codex 代理）
+    env_worker.update(SW_HOME=str(h), SW_JOB_ID=meta["job"], SW_ROUND=str(n),
+                      SW_REPORT_FILE=str(rd / "report-input.json"))
     try:
         with file_lock(d / "job.lock"):
             current = load_meta(d)
@@ -616,6 +628,12 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             meta.update(state="running", started=meta.get("started") or now(), pid=proc.pid,
                         pgid=proc.pid if os.name != "nt" else None,
                         process_started=process_started(proc.pid))
+            execution = {"v": 1, "job": meta["job"], "round": n, "source": "worker_process",
+                         "state": "running", "pid": proc.pid, "pgid": meta["pgid"],
+                         "process_started": meta["process_started"], "started": now(), "exit": None,
+                         "agent": agent_of(meta), "provider": meta.get("provider"),
+                         "model": meta.get("model"), "cwd": meta["cwd"]}
+            write_atomic(rd / "execution.json", json.dumps(execution, ensure_ascii=False, indent=2))
             save_meta(d, meta)
     except BaseException:
         err.close()
@@ -833,6 +851,15 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         outcome = "ok"
 
     rec.update(exit=code, ended=now(), outcome=outcome, error=brief(turn_error, 400))
+    execution.update(state="exited", exit=code, ended=rec["ended"], outcome=outcome,
+                     timed_out=timed_out, error=brief(turn_error, 400))
+    write_atomic(rd / "execution.json", json.dumps(execution, ensure_ascii=False, indent=2))
+    if (rd / "report-input.json").exists():
+        try:
+            submit_report(h, d, n, bounded_json(rd / "report-input.json", 8192), source="worker_file")
+        except (OSError, ValueError) as error:
+            write_atomic(rd / "report-error.json", json.dumps({"error": str(error), "at": now()}))
+            registry(h, "result_report_error", meta, round=n, error=str(error))
     meta["state"] = "settled"
     meta["outcome"] = outcome
     meta["settled"] = now()
@@ -1171,6 +1198,9 @@ def cmd_apply(a) -> int:
             die("apply requires an isolated workspace")
         if meta.get("state") != "verified" or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid")):
             die("apply requires a finished, verified worker")
+        links_ok, links_reason = linked_gate(h, d, meta)
+        if not links_ok:
+            die("linked jobs prevent integration: " + links_reason)
         receipt = load_json(d / "verdict.json") or {}
         evidence = workspace_evidence(meta["cwd"], h, meta.get("expect") or [])
         if receipt.get("verdict") != "pass" or receipt.get("workspace") != evidence or \
@@ -1561,7 +1591,9 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
     tests_ok = not audit or not audit["warnings"] or allow_test_changes
     changes = record_changes(h, d, meta) if meta.get("snapshot") else None
     scope_ok = not changes or not changes["outside_scope"]
-    verdict = "pass" if (code == 0 or accepted_preexisting) and arts_ok and tests_ok and scope_ok and evidence else "fail"
+    linked_jobs = observe_links(h, d, meta) if meta.get("rounds") else []
+    links_ok = all(not link["required"] or link["state"] == "complete" for link in linked_jobs)
+    verdict = "pass" if (code == 0 or accepted_preexisting) and arts_ok and tests_ok and scope_ok and evidence and links_ok else "fail"
     v = {
         "verdict": verdict,
         "cmd": cmd,
@@ -1579,11 +1611,17 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         "test_changes_approved": bool(allow_test_changes and audit and audit["warnings"]),
         "baseline_comparison": comparison,
         "preexisting_accepted": accepted_preexisting,
+        "linked_jobs": linked_jobs,
+        "linked_jobs_ok": links_ok,
         "scope_ok": scope_ok,
         "changes": {key: value for key, value in changes.items() if key != "after"} if changes else None,
         "logs": gate["logs"],
     }
     write_atomic(d / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
+    if meta.get("rounds"):
+        history = d / f"r{len(meta['rounds'])}"
+        history.mkdir(exist_ok=True)
+        write_atomic(history / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
     meta["verify_cmd"] = cmd          # --cmd 覆盖后，后续续跑沿用新 gate
     meta["expect"] = expect
     meta["confirmation"] = None
@@ -1619,7 +1657,8 @@ def cmd_verify(a) -> int:
                          and saved.get("expect", []) == meta.get("expect", [])
                          and (meta.get("verdict") or {}).get("verdict") == "pass"
                          and meta.get("state") == "verified"
-                         and not job_alive(meta.get("verification_pid")))
+                         and not meta.get("verification_pid")
+                         and linked_gate(h, d, meta)[0])
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             valid, error = False, str(exc)
         print(json.dumps({"job": a.job, "verdict": "pass" if valid else "stale",
@@ -1775,8 +1814,9 @@ def cmd_continue(a) -> int:
             return 1
         if meta.get("state") in ("queued", "running"):
             die("worker is already queued or running; wait or cancel before continuing")
-        if job_alive(meta.get("verification_pid")):
-            die("verification is still running; wait before continuing")
+        if meta.get("verification_pid") or meta.get("review_pending") or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
+            die("execution or completion action is still active or uncertain; inspect it before continuing")
+        protect_linked_retry(h, d, meta, getattr(a, "ack_uncertain", False))
         sid = a.session_id or meta.get("session_id")
         if getattr(a, "pipeline_reason", None):
             pipeline = _pipeline_state(meta)
@@ -1808,12 +1848,347 @@ def cmd_continue(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 结构化结果与外部长作业（报告与执行事实分开保存）
+
+def bounded_json(path: Path, limit: int, roots=None):
+    path = path.expanduser().resolve()
+    if roots is not None and not any(path == root or root in path.parents for root in roots):
+        raise ValueError("evidence path is outside allowed roots")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("JSON input must be a bounded regular file")
+        current = path.stat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("evidence file changed before read")
+        if roots is not None:
+            opened = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve() if sys.platform.startswith("linux") else path.resolve()
+            if not any(opened == root or root in opened.parents for root in roots):
+                raise ValueError("opened evidence is outside allowed roots")
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            raise ValueError("JSON input exceeds byte limit")
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSON field: " + key)
+                result[key] = value
+            return result
+        def invalid(value):
+            raise ValueError("invalid JSON number: " + value)
+        return json.loads(data, object_pairs_hook=pairs, parse_constant=invalid)
+    finally:
+        os.close(fd)
+
+
+def fields(value, required, optional=()):
+    if not isinstance(value, dict) or set(required) - set(value) or set(value) - set(required) - set(optional):
+        raise ValueError("invalid object fields; required: " + ", ".join(required))
+
+
+def short_text(value, limit=500, empty=False):
+    if not isinstance(value, str) or len(value) > limit or (not empty and not value.strip()):
+        raise ValueError("invalid text field")
+
+
+def bounded_list(value, limit):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ValueError("invalid list or item limit exceeded")
+    return value
+
+
+def artifact_specs(value):
+    for artifact in bounded_list(value, 30):
+        fields(artifact, ("path",), ("name", "note"))
+        short_text(artifact["path"])
+        for key in ("name", "note"):
+            if key in artifact:
+                short_text(artifact[key], 200 if key == "name" else 500, empty=True)
+
+
+def result_report(value) -> dict:
+    fields(value, ("v", "summary"), ("inputs", "config", "thresholds", "items", "anomalies", "artifacts"))
+    if type(value["v"]) is not int or value["v"] != 1:
+        raise ValueError("result requires v: 1")
+    short_text(value["summary"], 2000)
+    for key in ("inputs", "config"):
+        mapping = value.get(key, {})
+        if not isinstance(mapping, dict) or len(mapping) > 64:
+            raise ValueError("invalid scalar map")
+        for name, scalar in mapping.items():
+            short_text(name, 64)
+            if isinstance(scalar, str):
+                short_text(scalar, 500, empty=True)
+            elif type(scalar) not in (bool, int, float) or (type(scalar) is float and not math.isfinite(scalar)):
+                raise ValueError("map values must be finite scalars")
+    for threshold in bounded_list(value.get("thresholds", []), 20):
+        fields(threshold, ("name",), ("requested", "adopted", "unit", "met", "note"))
+        short_text(threshold["name"])
+        for key, limit in (("requested", 200), ("adopted", 200), ("unit", 50), ("note", 500)):
+            if key in threshold:
+                short_text(threshold[key], limit, empty=True)
+        if "met" in threshold and type(threshold["met"]) is not bool:
+            raise ValueError("threshold met must be boolean")
+    for item in bounded_list(value.get("items", []), 50):
+        fields(item, ("name", "status"), ("detail", "artifact"))
+        short_text(item["name"])
+        if item["status"] not in ("passed", "failed", "skipped", "unknown"):
+            raise ValueError("invalid result item status")
+        for key in ("detail", "artifact"):
+            if key in item:
+                short_text(item[key], 1000 if key == "detail" else 500, empty=True)
+    for anomaly in bounded_list(value.get("anomalies", []), 20):
+        short_text(anomaly, 1000, empty=True)
+    artifact_specs(value.get("artifacts", []))
+    if len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()) > 8192:
+        raise ValueError("report exceeds 8192 bytes; move details to artifacts")
+    return value
+
+
+def canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def selected_round(meta: dict, number=None) -> int:
+    n = len(meta.get("rounds") or []) if number is None else number
+    if type(n) is not int or n < 1 or n > len(meta.get("rounds") or []):
+        raise ValueError("round does not exist")
+    return n
+
+
+def submit_report(h: Path, d: Path, number: int, report: dict, source="cli") -> dict:
+    report = result_report(report)
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        n = selected_round(meta, number)
+        path = d / f"r{n}" / "report.json"
+        previous = load_json(path)
+        if previous:
+            if canonical(previous["report"]) != canonical(report):
+                raise ValueError("report conflict: this round already has a different report")
+            return {"job": meta["job"], "round": n, "replayed": True, "file": str(path)}
+        if n != len(meta["rounds"]):
+            raise ValueError("stale round cannot submit a new report")
+        path.parent.mkdir(exist_ok=True)
+        record = {"v": 1, "job": meta["job"], "round": n, "submitted_at": now(),
+                  "source": source, "report": report, "sha256": hashlib.sha256(canonical(report).encode()).hexdigest()}
+        write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2))
+        registry(h, "result_report", meta, round=n, sha256=record["sha256"])
+        return {"job": meta["job"], "round": n, "file": str(path), "replayed": False}
+
+
+def process_evidence(d: Path, meta: dict, n: int) -> dict:
+    evidence = load_json(d / f"r{n}" / "execution.json")
+    if evidence and evidence.get("job") == meta["job"] and evidence.get("round") == n:
+        return evidence
+    rec = meta["rounds"][n - 1]
+    return {"source": "legacy_round" if type(rec.get("exit")) is int and rec.get("ended") else "missing",
+            "exit": rec.get("exit") if type(rec.get("exit")) is int else None,
+            "ended": rec.get("ended"), "outcome": rec.get("outcome")}
+
+
+def cmd_result(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    meta = load_meta(d)
+    n = selected_round(meta, a.round)
+    if a.action == "submit":
+        if a.round is None or not a.file:
+            die("result submit requires --round and --file")
+        result = submit_report(h, d, n, bounded_json(Path(a.file), 8192))
+    else:
+        result = {"job": a.job, "round": n, "report": load_json(d / f"r{n}" / "report.json"),
+                  "report_error": load_json(d / f"r{n}" / "report-error.json"),
+                  "execution": process_evidence(d, meta, n),
+                  "verification": load_json(d / f"r{n}" / "verdict.json"),
+                  "review": load_json(d / f"r{n}" / "review.json"),
+                  "jobs": observe_links(h, d, meta, n)}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def local_location(value) -> bool:
+    return value.strip().lower() in {"local", "localhost", socket.gethostname().lower()}
+
+
+def job_link(value) -> dict:
+    fields(value, ("id", "location", "evidence_path"), ("stage", "expected_artifacts", "pid", "required"))
+    for key in ("id", "location", "evidence_path", "stage"):
+        if key in value:
+            short_text(value[key], 500 if key == "evidence_path" else 200)
+    if "pid" in value and (type(value["pid"]) is not int or value["pid"] <= 0):
+        raise ValueError("invalid linked job pid")
+    if "required" in value and type(value["required"]) is not bool:
+        raise ValueError("required must be boolean")
+    for name in bounded_list(value.get("expected_artifacts", []), 20):
+        short_text(name)
+    return {"required": True, **value}
+
+
+def links_for(d: Path, n: int) -> list:
+    path = d / f"r{n}" / "links.json"
+    value = bounded_json(path, 65536) if path.exists() else []
+    if not isinstance(value, list) or len(value) > 10:
+        raise ValueError("invalid linked job records")
+    return value
+
+
+def job_evidence(value, identity: str) -> dict:
+    fields(value, ("v", "id", "state", "updated_at"), ("exit", "stage", "artifacts", "detail"))
+    if type(value["v"]) is not int or value["v"] != 1 or value["id"] != identity or value["state"] not in ("running", "exited", "failed"):
+        raise ValueError("invalid job evidence identity, version or state")
+    short_text(value["updated_at"], 64)
+    timestamp = datetime.fromisoformat(value["updated_at"].replace("Z", "+00:00"))
+    if timestamp.tzinfo is None or timestamp.timestamp() > time.time() + 60:
+        raise ValueError("job evidence requires a valid timezone timestamp, not in the future")
+    if "exit" in value and type(value["exit"]) is not int:
+        raise ValueError("exit must be an integer")
+    if value["state"] == "running" and "exit" in value:
+        raise ValueError("running evidence cannot declare an exit")
+    for key in ("stage", "detail"):
+        if key in value:
+            short_text(value[key], 200 if key == "stage" else 2000, empty=True)
+    artifact_specs(value.get("artifacts", []))
+    return value
+
+
+def cmd_evidence(a) -> int:
+    roots = [Path(root).expanduser().resolve() for root in a.root]
+    value = job_evidence(bounded_json(Path(a.file), 256 * 1024, roots), a.identity)
+    missing = []
+    for artifact in value.get("artifacts", []):
+        path = Path(artifact["path"]).expanduser()
+        path = (Path(a.cwd) / path).resolve() if not path.is_absolute() else path.resolve()
+        if not any(path == root or root in path.parents for root in roots) or not path.is_file():
+            missing.append(artifact.get("name") or artifact["path"])
+    print(json.dumps({"evidence": value, "missing_artifacts": missing}, ensure_ascii=False))
+    return 0
+
+
+def observe_links(h: Path, d: Path, meta: dict, n=None) -> list:
+    n = selected_round(meta, n)
+    observed = []
+    for link in links_for(d, n):
+        record = {"id": link["id"], "round": n, "location": link["location"], "stage": link.get("stage"),
+                  "required": link["required"], "state": "unknown", "exit": None, "exit_known": False,
+                  "pid_alive": None, "source": "linked_evidence_file", "evidence_path": link["evidence_path"]}
+        observed.append(record)
+        if not local_location(link["location"]):
+            record["problem"] = "remote evidence is not read locally; no remote adapter configured"
+            continue
+        roots = [link["cwd"]] + [p for p in os.environ.get("SW_EVIDENCE_ROOTS", "").split(os.pathsep) if p and Path(p).is_absolute()]
+        path = Path(link["evidence_path"])
+        if not path.is_absolute():
+            path = Path(link["cwd"]) / path
+        argv = [sys.executable, str(Path(__file__).resolve()), "_evidence", "--file", str(path),
+                "--identity", link["id"], "--cwd", link["cwd"]]
+        for root in roots:
+            argv += ["--root", root]
+        try:
+            result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1, text=True)
+            if result.returncode:
+                raise ValueError(result.stderr.strip()[-500:] or "evidence read failed")
+            read = json.loads(result.stdout)
+            value = read["evidence"]
+            artifacts = value.get("artifacts", [])
+            listed = {a.get("name") or a["path"] for a in artifacts}
+            missing = sorted(set(read["missing_artifacts"]) | (set(link.get("expected_artifacts", [])) - listed))
+            record.update(evidence_state=value["state"], updated_at=value["updated_at"], exit=value.get("exit"),
+                          exit_known="exit" in value, artifacts=artifacts, missing_artifacts=missing,
+                          stage=value.get("stage") or link.get("stage"))
+            pid = link.get("pid")
+            if pid:
+                alive = job_alive(pid)
+                record["pid_alive"] = False if not alive else True if link.get("process_started") and process_started(pid) == link["process_started"] else None
+            if value["state"] == "running":
+                if pid and record["pid_alive"] is not True:
+                    record["problem"] = "running evidence has no matching live PID identity"
+                elif time.time() - datetime.fromisoformat(value["updated_at"].replace("Z", "+00:00")).timestamp() > 1800:
+                    record.update(state="stale", problem="evidence is older than 30 minutes; the job may still be running")
+                else:
+                    record["state"] = "running"
+            elif record["pid_alive"] is True:
+                record["problem"] = "terminal evidence conflicts with a live recorded process"
+            elif value["state"] == "failed" or (value.get("exit") is not None and value["exit"] != 0):
+                record["state"] = "failed"
+            elif value.get("exit") is None:
+                record["problem"] = "terminal evidence has no exit code"
+            elif missing:
+                record.update(state="incomplete", problem="expected artifacts are missing or outside allowed roots")
+            else:
+                record["state"] = "complete"
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            record["problem"] = "evidence read timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+    return observed
+
+
+def linked_gate(h: Path, d: Path, meta: dict) -> tuple[bool, str]:
+    if not meta.get("rounds"):
+        return True, ""
+    pending = [r for r in observe_links(h, d, meta) if r["required"] and r["state"] != "complete"]
+    return not pending, "; ".join(r["id"] + ": " + r["state"] for r in pending)
+
+
+def protect_linked_retry(h: Path, d: Path, meta: dict, ack=False) -> None:
+    if not meta.get("rounds"):
+        return
+    for record in observe_links(h, d, meta):
+        if not record["required"] or record["state"] in ("complete", "failed"):
+            continue
+        if record["state"] == "running" or record["pid_alive"] is True or not ack:
+            raise ValueError("linked job still active or uncertain; inspect it before retry: " + record["id"])
+
+
+def cmd_jobs(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    if a.action == "attach":
+        if a.round is None or not a.file:
+            die("jobs attach requires --round and --file")
+        link = job_link(bounded_json(Path(a.file), 16384))
+        with file_lock(d / "job.lock"):
+            meta = load_meta(d)
+            n = selected_round(meta, a.round)
+            if meta.get("isolation") and meta["isolation"].get("state") != "ready":
+                die("wait for isolated workspace setup before attaching external evidence")
+            links = links_for(d, n)
+            previous = next((r for r in links if r["id"] == link["id"]), None)
+            if previous:
+                if previous["contract"] != canonical(link):
+                    die("linked job ID conflict")
+                result = {"job": a.job, "round": n, "replayed": True}
+            else:
+                if n != len(meta["rounds"]) or len(links) >= 10:
+                    die("stale round or link limit exceeded")
+                links.append({**link, "contract": canonical(link), "cwd": meta["cwd"], "attached_at": now(),
+                              "process_started": process_started(link.get("pid")) if local_location(link["location"]) else None})
+                (d / f"r{n}").mkdir(exist_ok=True)
+                write_atomic(d / f"r{n}" / "links.json", json.dumps(links, ensure_ascii=False, indent=2))
+                registry(h, "job_link", meta, round=n, linked_id=link["id"])
+                result = {"job": a.job, "round": n, "replayed": False}
+    else:
+        meta = load_meta(d)
+        result = {"job": a.job, "round": selected_round(meta, a.round), "jobs": observe_links(h, d, meta, a.round)}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------- 观测
 
 def summarize(d: Path, meta: dict) -> dict:
     rounds = []
     for r in meta.get("rounds") or []:
         rounds.append({k: r.get(k) for k in ("n", "kind", "exit", "outcome", "session_id", "error")})
+    n = len(meta.get("rounds") or [])
+    report = load_json(d / f"r{n}" / "report.json") if n else None
     return {
         "job": meta["job"],
         "state": meta.get("state"),
@@ -1832,6 +2207,8 @@ def summarize(d: Path, meta: dict) -> dict:
         "pinned": bool(meta.get("pinned")), "archived": bool(meta.get("archived")),
         "retired": bool(meta.get("retired")),
         "result_preview": (meta.get("result") or {}).get("preview"),
+        "structured_result": {"round": n, "summary": report["report"]["summary"], "source": report["source"],
+                              "file": str(d / f"r{n}" / "report.json")} if report else None,
         "dir": str(d),
     }
 
@@ -3316,6 +3693,10 @@ def cmd_review(a) -> int:
         current["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
                               "session": res["session"], "secs": res["secs"],
                               "round": reviewed_round, "workspace": reviewed_workspace, "logs": res["logs"]}
+        if reviewed_round:
+            (d / f"r{reviewed_round}").mkdir(exist_ok=True)
+            write_atomic(d / f"r{reviewed_round}" / "review.json", json.dumps(current["review"], ensure_ascii=False, indent=2))
+            write_atomic(d / f"r{reviewed_round}" / "review.md", body)
         save_meta(d, current)
         registry(h, "review", current, agent=agent, verdict=verdict)
     print(json.dumps({"job": m["job"], "agent": agent, "verdict": verdict,
@@ -3412,6 +3793,9 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     if m.get("queue"):
         registry(h, "pipeline_skip", m, reason="queue owns retry admission")
         return False
+    if m.get("rounds") and any(link["required"] for link in links_for(d, len(m["rounds"]))):
+        registry(h, "pipeline_skip", m, reason="linked jobs require explicit retry inspection")
+        return False
     if m.get("state") in ("queued", "running", "canceled") or m.get("retired"):
         registry(h, "pipeline_skip", m, reason=f"{reason}: worker is active or canceled")
         return False
@@ -3446,6 +3830,8 @@ def _is_quota_error(m: dict) -> bool:
 
 def fallback_job(h: Path, d: Path, m: dict) -> bool:
     """codex 额度耗尽时自动用 qwen 额度重派（同一个任务书/gate/cwd）。"""
+    if m.get("rounds") and any(link["required"] for link in links_for(d, len(m["rounds"]))):
+        return False
     if m.get("fellback") or m.get("queue"):
         return False
     job = m["job"]
@@ -3713,6 +4099,8 @@ def cmd_prune(a) -> int:
             if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
                     meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or job_alive(meta.get("watcher_pid")) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
+            if meta.get("rounds") and any(link["state"] not in ("complete", "failed") for link in observe_links(h, d, meta)):
+                continue
             if meta.get("state") == "canceled" or old_enough:
                 gone.append(meta.get("job") or d.name)
                 if not a.dry_run:
@@ -3736,7 +4124,7 @@ QUEUE_DEFAULTS = {
     "isolate": None, "share_dependency": [], "priority": "P2", "depends_on": [],
     "require_confirmation": False, "require_review": False, "integration_required": None, "max_attempts": 1,
 }
-QUEUE_ACTIVE = {"running", "verifying", "reviewing", "admitted", "uncertain", "settling", "canceling"}
+QUEUE_ACTIVE = {"running", "verifying", "reviewing", "admitted", "uncertain", "settling", "canceling", "awaiting_jobs"}
 
 
 def queue_dir(h: Path) -> Path:
@@ -3937,6 +4325,9 @@ def queue_import(h: Path, batch: str, tasks: list, recover=False, source_fingerp
 
 def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
     queue = meta.get("queue") or {}
+    links_ok, links_reason = linked_gate(h, h / "jobs" / meta["job"], meta)
+    if not links_ok:
+        return "awaiting_jobs", links_reason
     if meta.get("state") != "verified" or (meta.get("verdict") or {}).get("verdict") != "pass":
         return "blocked_failure", "dependency has not passed its gate"
     if meta.get("verification_pid") and not job_alive(meta["verification_pid"]):
@@ -3996,6 +4387,11 @@ def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
     if meta.get("state") in ("settled", "verified"):
         if job_alive(meta.get("watcher_pid")) or job_alive(meta.get("launcher_pid")):
             return "settling", ""
+        if job_alive(meta.get("pid")):
+            return "uncertain", "terminal record still has a live worker PID; inspect execution evidence"
+        links_ok, links_reason = linked_gate(h, h / "jobs" / meta["job"], meta)
+        if not links_ok:
+            return "awaiting_jobs", links_reason
         if meta.get("state") != "verified" or (meta.get("verdict") or {}).get("verdict") != "pass":
             return "failed", "worker or gate failed"
         if (meta.get("review") or {}).get("verdict") in ("fail", "error"):
@@ -4068,6 +4464,7 @@ def queue_retry(h: Path, job: str, message=None, ack_uncertain=False, session_id
             die("worker or watcher may still be active; inspect it before retrying")
         if queue_action_alive(d, meta):
             die("a recorded gate/review process may still be active; stop it before retrying")
+        protect_linked_retry(h, d, meta, ack_uncertain)
         records, errors = queue_records(h)
         if errors:
             die("repair corrupt metadata before retrying")
@@ -4099,6 +4496,8 @@ def queue_tick(h: Path) -> dict:
             state, _ = queue_state(h, meta, records)
             if state == "failed" and not meta.get("retired") and meta["queue"]["attempts"] < meta["queue"]["max_attempts"]:
                 d = h / "jobs" / job
+                if meta.get("rounds") and any(link["required"] for link in links_for(d, len(meta["rounds"]))):
+                    continue
                 if (meta.get("snapshot") and not (d / "snapshot.json").exists()) or (meta.get("protect_tests") and not (d / "test-baseline.json").exists()):
                     continue
                 with file_lock(h / "jobs" / job / "job.lock"):
@@ -4439,10 +4838,13 @@ def cmd_confirm(a) -> int:
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
         receipt = load_json(d / "verdict.json") or {}
-        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")) or meta.get("review_pending") or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
+        if meta.get("state") != "verified" or meta.get("verification_pid") or job_alive(meta.get("watcher_pid")) or meta.get("review_pending") or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
             die("confirmation requires passing verification and no failed review")
         if (meta.get("queue") or {}).get("require_review") and (meta.get("review") or {}).get("verdict") != "pass":
             die("queue contract requires passing review before confirmation")
+        links_ok, links_reason = linked_gate(h, d, meta)
+        if not links_ok:
+            die("linked jobs prevent confirmation: " + links_reason)
         if receipt.get("verdict") != "pass" or receipt.get("expect") != (meta.get("expect") or []) or receipt.get("workspace") != workspace_evidence(meta["cwd"], h, meta.get("expect") or []) or receipt.get("cmd") != meta.get("verify_cmd"):
             die("verification receipt is stale; rerun verify before confirming")
         meta["confirmation"] = {"at": now(), "note": a.note,
@@ -4544,6 +4946,22 @@ def main(argv: list[str]) -> int:
     work_options(sp)
 
     add("_queue_loop", cmd_queue_loop, "(内部) 队列调度循环")
+
+    sp = add("result", cmd_result, "每轮结构化报告（与机器执行证据分开）")
+    sp.add_argument("action", choices=["get", "submit"])
+    sp.add_argument("job")
+    sp.add_argument("--round", type=positive, default=None)
+    sp.add_argument("--file", default=None)
+    sp = add("jobs", cmd_jobs, "关联外部长作业与只读观察证据")
+    sp.add_argument("action", choices=["attach", "status"])
+    sp.add_argument("job")
+    sp.add_argument("--round", type=positive, default=None)
+    sp.add_argument("--file", default=None)
+    sp = add("_evidence", cmd_evidence, "(内部) 有界证据读取")
+    sp.add_argument("--file", required=True)
+    sp.add_argument("--identity", required=True)
+    sp.add_argument("--cwd", required=True)
+    sp.add_argument("--root", action="append", default=[])
 
     sp = add("dispatch", cmd_dispatch, "派发一个 worker（后台 dsh headless 进程 + Registry 登记）")
     sp.add_argument("task", help="worker 任务文本")

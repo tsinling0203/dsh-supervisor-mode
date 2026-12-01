@@ -81,6 +81,10 @@ sw config show
 
 ### 单任务派发与监督
 
+结果证据：`sw result get JOB [--round N]` 分开查看报告与进程退出、gate、审查。Worker 可选写 `SW_REPORT_FILE`，或 `sw result submit JOB --round N --file report.json`；每轮一份，8 KiB 上限，相同内容幂等，不同内容冲突，不能用自报 passed 覆盖真实 exit。
+
+长实验 / 导出用 `sw jobs attach JOB --round N --file link.json` 关联执行侧证据，`sw jobs status JOB` 只读观察，不接管或重启进程。required 默认 true，未 complete 时保留队列容量、阻止后继 / 确认 / 集成；完成后重新 verify。未知或 stale 不等于进程已停，不能因此派替代任务。含必需关联的任务不自动续跑 / fallback / 重试，取消 worker 不停止关联作业。格式见仓库 `docs/results.md`。
+
 1. **派发**（默认 `sw run` = dsh 的 job）
    ```bash
    # 主会话这样调（run_in_background: true）：

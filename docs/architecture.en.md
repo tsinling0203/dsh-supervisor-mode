@@ -55,6 +55,7 @@ sequenceDiagram
 | `sw run` | CLI | run a worker in the foreground; inside a DSH background job it becomes a DSH job (panel + completion notice) | bash tool |
 | `sw dispatch` | CLI | detached run (survives closing the session); pair with `sw wait` | long/out-of-session work |
 | `sw queue` | CLI / scheduler | durable contracts, priority, dependencies, capacity and successor completion gates | start / tick |
+| `sw result` / `sw jobs` | CLI / executor | per-round structured reports separate from process facts; read-only external job observation and completion gates | submit / query / verify |
 | Worker | child process | actual work: `dsh headless` / `codex exec` / `opencode run` / `claude -p` | spawned by sw |
 | `sw verify` | CLI | re-run the gate (command + artifact glob) → `verdict.json` | after settle / manual |
 | `sw review --bg` | CLI | read-only review, default dsh → `review.md` + `VERDICT: PASS/FAIL` | critical changes |
@@ -75,7 +76,7 @@ sequenceDiagram
 │   ├── meta.json         state machine + session_id + rounds[] + verdict + review
 │   ├── task.md           task text            verify.txt  gate
 │   ├── overlay.yml       generated per provider/model
-│   ├── r1/ r2/ …         events.jsonl · mirror.log · stdout/stderr · result.md
+│   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
 │   ├── verdict.json      gate evidence
 │   └── review.md         review verdict
 ├── notices/<owner>.jsonl completion / stall notices per session

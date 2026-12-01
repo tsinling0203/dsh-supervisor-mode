@@ -55,6 +55,7 @@ sequenceDiagram
 | `sw run` | CLI | 前台跑 worker（放进 dsh 后台 job → 面板可见 + 完成自动通知） | 主会话 bash 工具 |
 | `sw dispatch` | CLI | detached 跑 worker（会话关掉也活着），须配 `sw wait` 唤醒器 | 需要脱离会话时 |
 | `sw queue` | CLI / 后台调度器 | 持久化任务契约、优先级、依赖与容量；完成门放行后继 | start / tick |
+| `sw result` / `sw jobs` | CLI / 执行器 | 每轮结构化报告与真实进程事实分开保存；只读观察关联长作业，未完成阻断门 | 提交 / 查询 / 验收 |
 | Worker | 子进程 | 真正干活：`dsh headless` / `codex exec` / `opencode run` / `claude -p` | sw spawn |
 | `sw verify` | CLI | 复跑 gate（命令 + 产物 glob）→ `verdict.json` | settle 后 / 手动 |
 | `sw review --bg` | CLI | 默认 dsh 只读审查 → `review.md` + `VERDICT: PASS/FAIL` | 关键改动 |
@@ -89,7 +90,7 @@ sequenceDiagram
 │   ├── meta.json         状态机：state/outcome/session_id/rounds[]/verdict/review/pipeline
 │   ├── task.md           任务书原文        verify.txt   gate
 │   ├── overlay.yml       按 provider 自动生成的 worker overlay
-│   ├── r1/ r2/ …         events.jsonl · mirror.log（think/tool/result/say）· stdout/stderr · result.md
+│   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
 │   └── review.md         审查结论
 ├── notices/<owner>.jsonl 完工/卡住通知（按会话归属）

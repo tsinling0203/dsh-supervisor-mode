@@ -30,7 +30,7 @@ FAKE_DSH = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 task = sys.stdin.read().strip()
-task = task.split("\n\n[SW 验收契约]", 1)[0].split("\n\n上一轮验收反馈：", 1)[0].strip()
+task = task.split("\n\n[SW 验收契约]", 1)[0].split("\n\n[SW 结果协议]", 1)[0].split("\n\n上一轮验收反馈：", 1)[0].strip()
 print(json.dumps({"type": "session", "sessionId": "offline-session"}), flush=True)
 if task == "weaken":
     Path("test_value.py").write_text("def test_value():\n    pass\n")
@@ -71,6 +71,13 @@ if task == "queue-b":
     Path("b.txt").write_text("B")
 if task == "queue-fail":
     sys.exit(1)
+if task in ("report-ok", "report-fail", "report-invalid"):
+    report = {"v": 1, "summary": "all checks passed", "items": [{"name": "test", "status": "passed"}]}
+    if task == "report-invalid":
+        report["exit"] = 0
+    Path(os.environ["SW_REPORT_FILE"]).write_text(json.dumps(report))
+    if task == "report-fail":
+        sys.exit(7)
 if task == "weaken-config":
     Path("pytest.ini").write_text("[pytest]\naddopts = --ignore=tests/critical\n")
 if task == "long":
@@ -987,6 +994,8 @@ class Reliability(unittest.TestCase):
         meta["verification_pid"] = 99999999
         sw.save_meta(d, meta)
         self.cli("review", "one", "--ack-uncertain", code=2)
+        self.cli("confirm", "one", code=2)
+        self.cli("verify", "one", "--check", code=1)
         self.assertEqual(self.queue_states()["one"], "uncertain")
 
     def test_queue_uncertain_admission_is_not_replayed_even_with_retry_budget(self):
@@ -1213,6 +1222,248 @@ class Reliability(unittest.TestCase):
         sw.update_config(self.h, "worker.provider", "qwen")
         self.cli("queue", "recover-import", "partial", code=2)
         self.assertFalse((self.h / "jobs/b").exists())
+
+    def test_structured_worker_report_cannot_override_process_exit(self):
+        d = self.start("report-fail", "--verify", "true", code=1)
+        result = json.loads(self.cli("result", "get", d.name).stdout)
+        self.assertEqual(result["report"]["report"]["items"][0]["status"], "passed")
+        self.assertEqual(result["execution"]["exit"], 7)
+        self.assertEqual(result["execution"]["source"], "worker_process")
+        self.assertEqual(result["execution"]["outcome"], "failed")
+        self.assertEqual(sw.load_meta(d)["state"], "settled")
+        self.assertEqual(result["verification"]["exit"], 0)
+        self.cli("verify", d.name, "--check", code=1)
+
+    def test_post_exit_supervisor_failure_keeps_observed_exit(self):
+        args = types.SimpleNamespace(home=str(self.h), task="report-ok", job="test-job", cwd=str(self.cwd),
+                                     agent="dsh", verify="true", owner="offline", target=None, expect=[], timeout=0, quiet=True)
+        with patch.dict(os.environ, self.env), patch.object(sw, "submit_report", side_effect=RuntimeError("post-exit failure")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sw.cmd_run(args), 1)
+        d = self.h / "jobs/test-job"
+        meta = sw.load_meta(d)
+        self.assertEqual(meta["outcome"], "error")
+        self.assertEqual(meta["rounds"][0]["exit"], 0)
+        self.assertEqual(json.loads(self.cli("result", "get", d.name).stdout)["execution"]["exit"], 0)
+
+    def test_linked_work_holds_capacity_and_prevents_duplicate_admission(self):
+        d = self.add_queue("one", "ok", "--max-attempts", "3")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("one")
+        self.attach_link(d)
+        self.write_evidence()
+        self.add_queue("two", "counter")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.assertEqual(self.queue_states()["one"], "awaiting_jobs")
+        self.write_evidence(state="exited", exit=0)
+        self.cli("verify", d.name)
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], ["two"])
+        self.wait_queue_terminal("two")
+
+    def test_report_validation_replay_conflict_and_stale_round(self):
+        d = self.start("report-ok", "--verify", "true")
+        path = self.base / "report.json"
+        report = sw.load_json(d / "r1/report.json")["report"]
+        path.write_text(json.dumps(report, sort_keys=True))
+        self.assertTrue(json.loads(self.cli("result", "submit", d.name, "--round", "1", "--file", str(path)).stdout)["replayed"])
+        report["summary"] = "different"
+        path.write_text(json.dumps(report))
+        self.cli("result", "submit", d.name, "--round", "1", "--file", str(path), code=2)
+        self.cli("continue", d.name, "ok")
+        self.cli("wait", d.name, "--timeout", "10")
+        self.cli("result", "submit", d.name, "--round", "1", "--file", str(path), code=2)
+        self.assertIsNone(json.loads(self.cli("result", "get", d.name).stdout)["report"])
+        self.assertEqual(json.loads(self.cli("result", "get", d.name, "--round", "1").stdout)["execution"]["exit"], 0)
+        self.assertEqual(json.loads(self.cli("result", "get", d.name, "--round", "1").stdout)["verification"]["verdict"], "pass")
+
+    def test_invalid_worker_report_is_retained_without_changing_outcome(self):
+        d = self.start("report-invalid", "--verify", "true")
+        result = json.loads(self.cli("result", "get", d.name).stdout)
+        self.assertIsNone(result["report"])
+        self.assertIn("fields", result["report_error"]["error"])
+        self.assertEqual(result["execution"]["exit"], 0)
+        self.assertEqual(sw.load_meta(d)["state"], "verified")
+
+    def test_new_report_cannot_attach_to_an_old_unreported_round(self):
+        d = self.start("ok", "--verify", "true")
+        self.cli("continue", d.name, "ok")
+        self.cli("wait", d.name, "--timeout", "10")
+        file = self.base / "report.json"
+        file.write_text('{"v":1,"summary":"current round"}')
+        self.cli("result", "submit", d.name, "--round", "1", "--file", str(file), code=2)
+        self.cli("result", "submit", d.name, "--round", "2", "--file", str(file))
+        self.assertIsNone(json.loads(self.cli("result", "get", d.name, "--round", "1").stdout)["report"])
+
+    def test_report_schema_and_input_bounds(self):
+        for value in ({"v": True, "summary": "x"}, {"v": 1, "summary": ""},
+                      {"v": 1, "summary": "x", "execution": {"exit": 0}},
+                      {"v": 1, "summary": "x", "inputs": {"n": float("inf")}},
+                      {"v": 1, "summary": "x", "items": [{"name": "x", "status": "success"}]},
+                      {"v": 1, "summary": "x", "thresholds": [{"name": "x", "met": 1}]},
+                      {"v": 1, "summary": "x", "anomalies": ["a" * 1000] * 20}):
+            with self.subTest(value=str(value)[:80]), self.assertRaises(ValueError):
+                sw.result_report(value)
+        path = self.base / "input.json"
+        for raw in ('{"v":1,"v":1,"summary":"x"}', '{"v":1,"summary":"x","inputs":{"n":NaN}}'):
+            path.write_text(raw)
+            with self.assertRaises(ValueError):
+                sw.bounded_json(path, 8192)
+        path.write_text("x" * 8193)
+        with self.assertRaises(ValueError):
+            sw.bounded_json(path, 8192)
+
+    def test_concurrent_reports_accept_one_and_keep_actual_execution_missing(self):
+        d, meta = self.job()
+        (d / "r1").mkdir()
+        files = []
+        for i in range(2):
+            file = self.base / f"report-{i}.json"
+            file.write_text(json.dumps({"v": 1, "summary": str(i)}))
+            files.append(file)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda p: subprocess.run([sys.executable, str(CLI), "result", "submit", d.name,
+                "--round", "1", "--file", str(p)], env=self.env, capture_output=True, timeout=10), files))
+        self.assertEqual(sorted(p.returncode for p in results), [0, 2])
+        self.assertEqual(json.loads(self.cli("result", "get", d.name).stdout)["execution"]["source"], "missing")
+
+    def attach_link(self, d, identity="external", **extra):
+        file = self.base / "link.json"
+        file.write_text(json.dumps({"id": identity, "location": "local", "evidence_path": "external.json", **extra}))
+        return self.cli("jobs", "attach", d.name, "--round", "1", "--file", str(file))
+
+    def write_evidence(self, **extra):
+        value = {"v": 1, "id": "external", "state": "running", "updated_at": sw.now(), **extra}
+        (self.cwd / "external.json").write_text(json.dumps(value))
+
+    def observe_link(self, d):
+        return json.loads(self.cli("jobs", "status", d.name).stdout)["jobs"][0]
+
+    def test_linked_jobs_observe_evidence_not_pid_or_exit_claims(self):
+        d, _ = self.job()
+        self.attach_link(d, expected_artifacts=["result"])
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        self.write_evidence()
+        self.assertEqual(self.observe_link(d)["state"], "running")
+        self.write_evidence(state="exited")
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        self.write_evidence(state="exited", exit=0, artifacts=[{"name": "result", "path": "output.txt"}])
+        self.assertEqual(self.observe_link(d)["state"], "incomplete")
+        (self.cwd / "output.txt").write_text("data")
+        self.assertEqual(self.observe_link(d)["state"], "complete")
+        self.write_evidence(state="exited", exit=3)
+        self.assertEqual(self.observe_link(d)["state"], "failed")
+        self.assertEqual(sw.load_meta(d)["state"], "settled")
+
+    def test_link_evidence_identity_staleness_future_and_remote(self):
+        d, _ = self.job()
+        self.attach_link(d)
+        self.write_evidence(id="different", state="exited", exit=0)
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        self.write_evidence(updated_at="2000-01-01T00:00:00Z")
+        self.assertEqual(self.observe_link(d)["state"], "stale")
+        self.write_evidence(updated_at="2099-01-01T00:00:00Z")
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        self.attach_link(d, identity="remote", location="remote-host", pid=os.getpid())
+        observed = json.loads(self.cli("jobs", "status", d.name).stdout)["jobs"][1]
+        self.assertIsNone(observed["pid_alive"])
+        self.assertEqual(observed["state"], "unknown")
+
+    def test_link_evidence_paths_fifo_and_hung_reads_are_bounded(self):
+        d, meta = self.job()
+        outside = self.base / "outside.json"
+        outside.write_text(json.dumps({"v": 1, "id": "external", "state": "exited", "exit": 0, "updated_at": sw.now()}))
+        (self.cwd / "external.json").symlink_to(outside)
+        self.attach_link(d)
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        (self.cwd / "external.json").unlink()
+        os.mkfifo(str(self.cwd / "external.json"))
+        start = time.monotonic()
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        self.assertLess(time.monotonic() - start, 3)
+        with patch.object(sw.subprocess, "run", side_effect=subprocess.TimeoutExpired("reader", 1)):
+            self.assertIn("timed out", sw.observe_links(self.h, d, meta)[0]["problem"])
+
+    def test_link_pid_identity_is_not_process_takeover(self):
+        d, meta = self.job()
+        self.attach_link(d, pid=os.getpid())
+        self.write_evidence()
+        self.assertEqual(self.observe_link(d)["state"], "running")
+        self.write_evidence(state="exited", exit=0)
+        self.assertEqual(self.observe_link(d)["state"], "unknown")
+        with patch.object(sw, "process_started", return_value="reused"):
+            self.write_evidence()
+            result = sw.observe_links(self.h, d, meta)[0]
+            self.assertEqual(result["state"], "unknown")
+            self.assertIsNone(result["pid_alive"])
+        self.cli("continue", d.name, "ok", "--ack-uncertain", code=2)
+
+    def test_link_waits_for_isolation_and_pins_actual_cwd(self):
+        d, meta = self.job()
+        meta["isolation"] = {"mode": "copy", "state": "pending"}
+        sw.save_meta(d, meta)
+        file = self.base / "link.json"
+        file.write_text('{"id":"external","location":"local","evidence_path":"external.json"}')
+        self.cli("jobs", "attach", d.name, "--round", "1", "--file", str(file), code=2)
+        isolated = self.base / "isolated"
+        isolated.mkdir()
+        meta.update(cwd=str(isolated), isolation={"mode": "copy", "state": "ready"})
+        sw.save_meta(d, meta)
+        (isolated / "external.json").write_text(json.dumps({"v": 1, "id": "external", "state": "exited", "exit": 0, "updated_at": sw.now()}))
+        self.write_evidence(state="failed", exit=1)
+        self.cli("jobs", "attach", d.name, "--round", "1", "--file", str(file))
+        self.assertEqual(self.observe_link(d)["state"], "complete")
+
+    def test_prune_preserves_unresolved_advisory_link_without_dependencies(self):
+        d, meta = self.job()
+        meta.update(state="canceled", outcome="canceled")
+        sw.save_meta(d, meta)
+        self.attach_link(d, required=False)
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.write_evidence(state="exited", exit=0)
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+
+    def test_link_gates_queue_retry_confirmation_and_record_retention(self):
+        d = self.add_queue("parent", "ok", "--max-attempts", "3")
+        self.add_queue("child", "ok", "--depends-on", "parent")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        self.attach_link(d)
+        self.write_evidence()
+        self.assertEqual(self.queue_states()["parent"], "awaiting_jobs")
+        self.assertEqual(self.queue_states()["child"], "awaiting_jobs")
+        self.cli("verify", d.name, code=1)
+        self.cli("confirm", d.name, code=2)
+        self.cli("queue", "retry", d.name, "--ack-uncertain", code=2)
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.assertEqual(len(sw.load_meta(d)["rounds"]), 1)
+        self.cli("inbox", "--ack")
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.write_evidence(state="exited", exit=0)
+        self.cli("verify", d.name)
+        self.cli("confirm", d.name)
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], ["child"])
+        self.wait_queue_terminal("child")
+
+    def test_link_attach_replay_conflict_and_stale_round(self):
+        d = self.start("ok", "--verify", "true")
+        self.assertFalse(json.loads(self.attach_link(d).stdout)["replayed"])
+        self.assertTrue(json.loads(self.attach_link(d).stdout)["replayed"])
+        file = self.base / "link.json"
+        changed = json.loads(file.read_text())
+        changed["stage"] = "changed"
+        file.write_text(json.dumps(changed))
+        self.cli("jobs", "attach", d.name, "--round", "1", "--file", str(file), code=2)
+        self.write_evidence(state="exited", exit=0)
+        self.cli("continue", d.name, "ok")
+        self.cli("wait", d.name, "--timeout", "10")
+        file = self.base / "link.json"
+        file.write_text(json.dumps({"id": "late", "location": "local", "evidence_path": "external.json"}))
+        self.cli("jobs", "attach", d.name, "--round", "1", "--file", str(file), code=2)
+        self.assertEqual(json.loads(self.cli("jobs", "status", d.name).stdout)["jobs"], [])
+        self.assertEqual(len(json.loads(self.cli("jobs", "status", d.name, "--round", "1").stdout)["jobs"]), 1)
 
     def test_queue_import_replay_preserves_original_owner_across_sessions(self):
         document = {"id": "cross-session", "defaults": {"cwd": str(self.cwd), "verify": "true"},

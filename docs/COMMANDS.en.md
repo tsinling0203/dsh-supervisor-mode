@@ -61,6 +61,19 @@ Batch replay does not redispatch. See the [task pool guide](queue.en.md) for JSO
 
 ## Observe
 
+### Structured reports and external work
+
+| Command | Purpose |
+|---|---|
+| `sw result get JOB [--round N]` | Current/historical report, process evidence, gate/review and linked jobs |
+| `sw result submit JOB --round N --file report.json` | One bounded report per round, idempotent identical replay; cannot override execution facts |
+| `sw jobs attach JOB --round N --file link.json` | Link an external experiment/export, required by default; no process takeover |
+| `sw jobs status JOB [--round N]` | Bounded local evidence observation with explicit missing/stale/unknown states |
+
+Workers may write `SW_REPORT_FILE` for automatic ingestion. Required unresolved jobs reserve queue capacity and block successors; explicitly verify after completion. Canceling a worker does not stop external work. See [results and linked jobs](results.en.md) for schemas, read limits and retry rules.
+
+### General observation
+
 | Command | Meaning |
 |---|---|
 | `sw brief <job> [--json]` | one-line progress (<1s) |

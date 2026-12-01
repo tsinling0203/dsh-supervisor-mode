@@ -79,6 +79,19 @@ sw wait <job> --timeout 3600
 
 ## 观测
 
+### 结构化报告与外部长作业
+
+| 命令 | 说明 |
+|---|---|
+| `sw result get JOB [--round N]` | 本轮 / 历史报告、实际进程证据、gate / 审查与关联作业 |
+| `sw result submit JOB --round N --file report.json` | 每轮一份、有界校验、相同内容幂等；不能覆盖退出事实 |
+| `sw jobs attach JOB --round N --file link.json` | 关联外部实验 / 导出，默认作为完成门；不接管进程 |
+| `sw jobs status JOB [--round N]` | 有界读取本地执行侧证据；缺失、过旧和退出码未知分别显示 |
+
+Worker 可选写 `SW_REPORT_FILE` 自动收录。所需长作业未 complete 时，队列保留容量并阻断后继，完成后须复跑 verify；取消 worker 不终止外部长作业。完整格式、读取边界与重试规则见[结果指南](results.md)。
+
+### 常规观测
+
 | 命令 | 说明 |
 |---|---|
 | `sw brief <job> [--json]` | 一行进度：state / 耗时 / 阶段 / 最近动作 / verify —— **<1 秒，随时可用** |
