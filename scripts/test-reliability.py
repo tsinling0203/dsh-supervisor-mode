@@ -640,6 +640,231 @@ class Reliability(unittest.TestCase):
         self.assertEqual((self.h / "agent.offset").read_text(), "0")
         self.cli("events", "--cursor", "1", code=2)
 
+    def test_history_compression_preserves_virtual_cursors_partial_tail_and_consumer(self):
+        sw.registry(self.h, "old", {})
+        initial = sw.agent_init_offset(self.h)
+        for n in range(12):
+            sw.registry(self.h, "new", {}, value=n, text="中文")
+        first = sw.event_page(self.h, initial, 3)
+        active = self.h / "registry.jsonl"
+        with active.open("ab") as out:
+            out.write(b'{"event":"tail"')
+        original = active.read_bytes()
+        sw.history_compact(self.h)
+        self.assertEqual(active.read_bytes(), original)
+        result = sw.history_compact(self.h, apply=True)
+        self.assertEqual(result["new_segments"], 1)
+        self.assertEqual(active.read_bytes(), b'{"event":"tail"')
+        rest = sw.event_page(self.h, first["cursor"])
+        self.assertEqual([e["value"] for e in rest["events"]], list(range(3, 12)))
+        self.assertEqual(sw.agent_init_offset(self.h), initial)
+        with active.open("ab") as out:
+            out.write(b'}\n')
+        seen = []
+        with patch.object(sw, "handle_event", side_effect=lambda h, ev, cfg: seen.append(ev)):
+            self.assertEqual(sw.agent_tick(self.h), 13)
+            self.assertEqual(sw.agent_tick(self.h), 0)
+        self.assertEqual(len(seen), 13)
+        self.assertEqual(seen[-1]["event"], "tail")
+
+    def test_history_rotation_recovers_both_sides_of_active_file_switch(self):
+        for phase in ("before_replace", "after_replace"):
+            with self.subTest(phase=phase):
+                h = self.base / phase
+                h.mkdir(); (h / "jobs").mkdir(); (h / "notices").mkdir()
+                sw.registry(h, "one", {})
+                original_replace, original_write = sw.os.replace, sw.write_atomic
+
+                def replace(source, target):
+                    if phase == "before_replace" and Path(target) == h / "registry.jsonl":
+                        raise OSError("injected before replace")
+                    return original_replace(source, target)
+
+                def write(path, value):
+                    if phase == "after_replace" and Path(path) == h / "history/layout.json" and (h / "history/rotation.json").exists():
+                        raise OSError("injected after replace")
+                    return original_write(path, value)
+
+                with patch.object(sw.os, "replace", side_effect=replace), patch.object(sw, "write_atomic", side_effect=write), self.assertRaises(OSError):
+                    sw.history_compact(h, apply=True)
+                self.assertTrue((h / "history/rotation.json").exists())
+                sw.registry(h, "two", {})
+                self.assertEqual([e["event"] for e in sw.event_page(h)["events"]], ["one", "two"])
+                self.assertFalse((h / "history/rotation.json").exists())
+
+    def test_history_concurrent_append_rotate_and_read_never_loses_events(self):
+        sw.agent_init_offset(self.h)
+        def work(n):
+            sw.registry(self.h, "record", {}, value=n)
+            if n % 4 == 0:
+                try:
+                    sw.history_compact(self.h, apply=True)
+                except BlockingIOError:
+                    pass
+            return n
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(work, range(40)))
+        seen, cursor = [], 0
+        while True:
+            page = sw.event_page(self.h, cursor, 7)
+            seen.extend(e["value"] for e in page["events"])
+            cursor = page["cursor"]
+            if not page["has_more"]:
+                break
+        self.assertEqual(sorted(seen), list(range(40)))
+        with patch.object(sw, "handle_event") as handler:
+            self.assertEqual(sw.agent_tick(self.h), 40)
+            self.assertEqual(handler.call_count, 40)
+
+    def test_history_corruption_stops_consumption_without_replay(self):
+        sw.agent_init_offset(self.h)
+        sw.registry(self.h, "first", {})
+        sw.history_compact(self.h, apply=True)
+        segment = next((self.h / "history").glob("*.gz"))
+        original = segment.read_bytes()
+        segment.write_bytes(original[:-5])
+        with self.assertRaises(ValueError):
+            sw.event_page(self.h)
+        with self.assertRaises(ValueError):
+            sw.agent_tick(self.h)
+        self.assertEqual(sw.agent_init_offset(self.h), 0)
+        segment.write_bytes(original)
+        with patch.object(sw, "handle_event"):
+            self.assertEqual(sw.agent_tick(self.h), 1)
+        committed = sw.agent_init_offset(self.h)
+        sw.registry(self.h, "second", {})
+        active = self.h / "registry.jsonl"
+        active.write_bytes(b'{"event":"rewritten event with enough padding"}\n' * 10)
+        with self.assertRaises(ValueError):
+            sw.agent_tick(self.h)
+        self.assertEqual(sw.agent_init_offset(self.h), committed)
+
+    def test_history_prune_requires_consumption_and_preserves_records_and_unread(self):
+        d, meta = self.job()
+        meta.update(state="canceled", outcome="canceled")
+        sw.save_meta(d, meta)
+        sw.agent_init_offset(self.h)
+        for n in range(3):
+            sw.registry(self.h, "history-test", meta if n == 0 else {}, value=n)
+            sw.history_compact(self.h, apply=True)
+        self.assertEqual(sw.history_compact(self.h, apply=True, prune=True, keep=1, days=0)["pruned"], [])
+        with patch.object(sw, "handle_event"):
+            self.assertEqual(sw.agent_tick(self.h), 3)
+        self.assertEqual(sw.history_compact(self.h, apply=True, prune=True, keep=1, days=0)["protected"], [d.name])
+        sw.emit_notice(self.h, d, meta)
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.cli("inbox", "--owner", "offline", "--ack")
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+        result = sw.history_compact(self.h, apply=True, prune=True, keep=1, days=0)
+        self.assertEqual(len(result["pruned"]), 2)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            sw.event_page(self.h, 0)
+        status = sw.history_status(self.h)
+        self.assertEqual(sw.event_page(self.h, status["first_cursor"])["events"][0]["value"], 2)
+        with patch.object(sw, "handle_event"):
+            self.assertEqual(sw.agent_tick(self.h), 0)
+
+    def test_history_initial_partial_event_is_skipped_after_rotation(self):
+        active = self.h / "registry.jsonl"
+        active.write_bytes(b'{"event":"historical')
+        sw.agent_init_offset(self.h)
+        with active.open("ab") as out:
+            out.write(b'"}\n{"event":"new"}\n')
+        sw.history_compact(self.h, apply=True)
+        with patch.object(sw, "handle_event") as handler:
+            self.assertEqual(sw.agent_tick(self.h), 1)
+            self.assertEqual(handler.call_args.args[1]["event"], "new")
+        self.assertFalse((self.h / "agent.partial").exists())
+
+    def test_history_segment_and_page_sizes_remain_bounded(self):
+        active = self.h / "registry.jsonl"
+        active.write_bytes(b"".join((json.dumps({"n": n, "text": "x" * 160000}) + "\n").encode() for n in range(60)))
+        sw.history_compact(self.h, apply=True)
+        status = sw.history_status(self.h)
+        self.assertEqual(status["segments"], 2)
+        page = sw.event_page(self.h, 0, 500)
+        self.assertTrue(page["has_more"])
+        self.assertLess(len(page["events"]), 60)
+        self.assertGreater(page["cursor"], 0)
+
+    def test_history_prune_preview_matches_apply_without_changing_events(self):
+        for n in range(3):
+            sw.registry(self.h, "preview", {}, value=n)
+            sw.history_compact(self.h, apply=True)
+        sw.agent_init_offset(self.h)
+        directory = self.h / "history"
+        before = {p.name: p.read_bytes() for p in directory.glob("*.gz")}
+        layout = (directory / "layout.json").read_bytes()
+        preview = sw.history_compact(self.h, prune=True, keep=1, days=0)
+        self.assertEqual(len(preview["pruned"]), 2)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in directory.glob("*.gz")})
+        self.assertEqual(layout, (directory / "layout.json").read_bytes())
+        applied = sw.history_compact(self.h, apply=True, prune=True, keep=1, days=0)
+        self.assertEqual(preview["pruned"], applied["pruned"])
+
+    def test_prune_keeps_newest_and_rejects_corrupt_unconfirmed_notices(self):
+        for name, date in (("old", "2000-01-01T00:00:00Z"), ("new", "2001-01-01T00:00:00Z")):
+            d = self.h / "jobs" / name
+            d.mkdir()
+            sw.save_meta(d, {"job": name, "owner": "offline", "state": "canceled", "rounds": [], "settled": date})
+        path = sw.notice_path(self.h, "offline")
+        path.write_text('{"job":"old","read":false}\nbroken\n')
+        self.cli("prune", "--days", "0", code=2)
+        self.assertTrue((self.h / "jobs/old").exists())
+        path.unlink()
+        self.cli("prune", "--days", "0", "--keep", "1")
+        self.assertFalse((self.h / "jobs/old").exists())
+        self.assertTrue((self.h / "jobs/new").exists())
+
+    def test_prune_retains_terminal_record_with_a_live_execution_pid(self):
+        d, meta = self.job()
+        meta.update(state="canceled", pid=os.getpid())
+        sw.save_meta(d, meta)
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        meta["pid"] = None
+        sw.save_meta(d, meta)
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+
+    def test_history_background_compaction_and_invalid_event_quarantine(self):
+        sw.agent_init_offset(self.h)
+        (self.h / "registry.jsonl").write_bytes(b'broken\n{"event":"new"}\n')
+        with patch.object(sw, "handle_event"):
+            self.assertEqual(sw.agent_tick(self.h), 1)
+            self.assertEqual(sw.agent_tick(self.h), 0)
+        invalid = list(sw.strict_jsonl(self.h / "history/invalid.jsonl"))
+        self.assertEqual(len(invalid), 1)
+        self.assertEqual(bytes.fromhex(invalid[0]["raw_hex"]), b"broken\n")
+        result = json.loads(self.cli("history", "compact", "--apply", "--bg").stdout)
+        output = Path(result["file"])
+        self.wait_for(output.exists)
+        self.assertTrue(json.loads(output.read_text())["applied"])
+        self.assertEqual(sw.history_status(self.h)["active_bytes"], 0)
+        with self.assertRaisesRegex(ValueError, "invalid event"):
+            sw.event_page(self.h)
+        (self.h / "history/layout.json").write_text('{"v":2}')
+        failed = json.loads(self.cli("history", "compact", "--apply", "--bg").stdout)
+        self.wait_for(Path(failed["file"]).exists)
+        self.assertEqual(json.loads(Path(failed["file"]).read_text())["state"], "error")
+
+    def test_invalid_rotation_layout_never_replaces_active_data(self):
+        sw.registry(self.h, "original", {})
+        active = self.h / "registry.jsonl"
+        original = active.read_bytes()
+        directory = self.h / "history"
+        stage = directory / ("active-" + "a" * 32 + ".jsonl")
+        stage.write_bytes(b"")
+        journal = {"stage": stage.name, "old_sha256": sw.content_sha(active), "new_sha256": sw.content_sha(stage),
+                   "layout": {"v": 1, "first": 0, "active_base": 10, "segments": []}}
+        (directory / "rotation.json").write_text(json.dumps(journal))
+        with self.assertRaises(ValueError):
+            sw.event_page(self.h)
+        self.assertEqual(active.read_bytes(), original)
+        self.assertTrue(stage.exists())
+
     def test_admin_and_prune_protect_active_pinned_and_unread(self):
         d = self.start("ok", "--verify", "true")
         self.cli("prune", "--days", "0")
@@ -917,6 +1142,71 @@ class Reliability(unittest.TestCase):
         self.wait_queue_terminal("low")
         report = json.loads(self.cli("queue", "export").stdout)
         self.assertIn("Dependencies: first", Path(report["file"]).read_text())
+
+    def test_dependency_receipts_expire_before_admission(self):
+        d = self.add_queue("parent", "queue-a")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        self.add_queue("child", "queue-b", "--depends-on", "parent")
+        (self.cwd / "a.txt").write_text("edited")
+        self.assertEqual(self.queue_states()["child"], "awaiting_verification")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        (self.cwd / "a.txt").write_text("A")
+        self.cli("verify", "parent")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("child")
+        self.assertEqual((self.cwd / "b.txt").read_text(), "B")
+
+    def test_stale_review_cannot_confirm_or_integrate_reverified_code(self):
+        d = self.start("edit", "--isolate", "copy", "--verify", "true")
+        self.cli("review", d.name)
+        meta = sw.load_meta(d)
+        (Path(meta["cwd"]) / "code.py").write_text("value = 3\n")
+        self.cli("verify", d.name)
+        self.cli("confirm", d.name, code=2)
+        self.cli("apply", d.name, "--apply", code=2)
+        self.cli("review", d.name)
+        self.cli("confirm", d.name)
+
+    def test_origin_receipt_expires_and_can_be_refreshed_without_copy(self):
+        self.add_queue("parent", "edit", "--isolate", "copy")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        self.cli("apply", "parent", "--apply", "--verify-origin")
+        self.add_queue("child", "ok", "--depends-on", "parent")
+        (self.cwd / "unrelated.txt").write_text("later edit")
+        self.assertEqual(self.queue_states()["child"], "awaiting_integration")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.cli("apply", "parent", "--apply", "--verify-origin")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("child")
+        self.assertEqual((self.cwd / "unrelated.txt").read_text(), "later edit")
+
+    def test_dependency_is_rechecked_after_admission_before_worker_exec(self):
+        self.add_queue("parent", "queue-a")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        d = self.add_queue("child", "queue-b", "--depends-on", "parent", "--isolate", "copy", "--delivery-only")
+        original = sw.spawn_round
+
+        def hold(args, h, directory, meta, task, kind, _locked=False):
+            (self.cwd / "a.txt").write_text("changed after admission")
+            original(args, h, directory, meta, task, kind, _locked=_locked)
+
+        with patch.object(sw, "spawn_round", side_effect=hold), patch.dict(os.environ, self.env):
+            sw.queue_tick(self.h)
+        self.wait_for(lambda: sw.load_meta(d)["queue"]["admission"] == "held")
+        self.assertFalse((d / "r1/execution.json").exists())
+        self.assertEqual(sw.load_meta(d)["queue"]["attempts"], 0)
+        (self.cwd / "a.txt").write_text("A")
+        self.cli("verify", "parent")
+        self.wait_for(lambda: not sw.job_alive(sw.load_meta(d).get("watcher_pid")))
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("child")
+        meta = sw.load_meta(d)
+        self.assertEqual(meta["queue"]["attempts"], 1)
+        self.assertEqual(meta["isolation"]["state"], "ready")
+        self.assertEqual((Path(meta["cwd"]) / "b.txt").read_text(), "B")
 
     def test_queue_rejects_bad_dag_before_writing_jobs(self):
         base = {"cwd": str(self.cwd), "verify": "true"}

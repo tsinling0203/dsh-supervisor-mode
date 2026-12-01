@@ -85,6 +85,7 @@ sequenceDiagram
 ~/.dsh/workers/
 ├── config.json           worker 默认（agent/provider/model/effort/patch）· patrol 间隔 · pipeline 规则
 ├── registry.jsonl        全局事件流：dispatch start settle verify review continue stalled reaped fallback
+├── history/              分段 gzip · layout.json（逻辑字节范围）· rotation.json（中断恢复）· invalid.jsonl
 ├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md（只读）
 ├── jobs/<job>/
 │   ├── meta.json         状态机：state/outcome/session_id/rounds[]/verdict/review/pipeline
@@ -111,6 +112,8 @@ agent  ──► settle →（gate fail）continue 一次
 ```
 
 守卫（踩过的坑）：agent 首次启动把 offset 定位到 registry 末尾（不回放历史）；只处理 15 分钟内且状态已落地的事件；`sw plan/review` 默认 `--bg`，禁止前台阻塞。
+
+事件压缩后 registry 是活动尾部，agent 和查询 API 都使用跨分段稳定的逻辑字节游标。维护先持久化恢复日志，再切换活动文件；显式清理保护消费者、现存任务与未读通知。依赖准入与实际开工前复核当前文件、审查和集成凭据，过期时阻断。详见[维护指南](history.md)。
 
 ## 6. 引擎 / 额度矩阵
 

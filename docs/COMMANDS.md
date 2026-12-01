@@ -79,6 +79,17 @@ sw wait <job> --timeout 3600
 
 ## 观测
 
+### 历史维护
+
+| 命令 | 说明 |
+|---|---|
+| `sw history status` | 可用游标范围、活动尾部大小、压缩段和消费者位置 |
+| `sw history compact [--apply] [--bg]` | 默认预览；分段 gzip 压缩，逻辑字节游标保持稳定 |
+| `sw history compact --prune --keep-segments 8 --days 7 [--apply] [--bg]` | 只清理已消费、无现存 job / 未读通知保护的最老前缀段 |
+| `sw prune --days 7 --keep 20 [--dry-run]` | 清理可删除的任务，额外保留最新 N 个终态任务；损坏通知阻止删除 |
+
+依赖凭据过期时显示 awaiting_verification / awaiting_review / awaiting_integration，必须检查并复验；开工前复查失败记录 held / not_started，不自动执行。原目录新增文件也会使集成凭据过期。完整清理顺序、后台结果和恢复边界见[维护指南](history.md)。
+
 ### 结构化报告与外部长作业
 
 | 命令 | 说明 |
@@ -214,7 +225,7 @@ prune 删除合格的 Git 隔离任务时会注销对应 worktree；有价值的
 通知按 job、owner、轮次和结论生成稳定 ID，重复收尾与补发不会生成相同通知；明确的新验收结论可产生新通知。
 读写和确认共享文件锁；旧通知的 `read` 标志继续兼容，未携带 ID 的旧通知可使用 `--ack`。
 `/events.json?job=...&owner=...&cursor=0&limit=100` 提供同样的只读查询，不改变 agent 游标。
-字节游标只对未截断的追加日志有效，不跨压缩；owner 精确筛选不构成本地 HTTP 认证。
+逻辑字节游标跨 `history compact` 压缩保持稳定；显式清理后的旧范围会报 expired，截断 / 校验错误不自动重放。owner 精确筛选不构成本地 HTTP 认证。
 
 ---
 
@@ -290,7 +301,7 @@ pipeline 规则（`sw config set pipeline.*`）：
 | `sw doctor` | 自检：dsh / profile / worker patch / 凭据 / registry |
 | `sw cancel <job>` | 终止 worker 进程组 |
 | `sw reap` | 收尾「进程已死但状态还是 running」的 job |
-| `sw prune [--days 7] [--dry-run]` | 清理 canceled / 超龄终态 job；保护活跃、验收中、执行器未退出、固定及未读通知记录 |
+| `sw prune [--days 7] [--keep 0] [--dry-run]` | 清理 canceled / 超龄终态 job；保留最新 N 项，保护活跃、验收中、执行器未退出、固定及未读通知记录 |
 
 POSIX 上新 worker 使用独立进程组，取消和超时先发 TERM，等待最多 2 秒后发 KILL。
 记录的 PID 启动标识不匹配时拒绝发送信号。旧任务缺少独立进程组记录时仅终止其 PID，避免误杀主会话。

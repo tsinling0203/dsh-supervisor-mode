@@ -78,6 +78,8 @@ sw config show
 - 受管理 job 的 `continue` 只重新排队；pipeline / fallback 不绕过容量。已知存活执行不能通过 `retry --ack-uncertain` 绕过；先检查进程与副作用。
 - 批次重放不增加轮次，部分导入需检查后 `recover-import BATCH`。完整契约见仓库 `docs/queue.md`。
 - Worker 只完成本轮工作和最终答复，不改任务池、确认通知、派生替代 worker 或向主会话注入汇报；机器 gate 与后续调度归 supervisor。
+- 依赖通过结论绑定当前文件。awaiting_verification / awaiting_review / awaiting_integration 表示凭据过期，检查后复验；开工前复查失败会 held / not_started，不要派替代 job。旧审查不能因一次复验就自动适用于新代码。
+- 历史用 `sw events --cursor` 读取，压缩后裸 registry 只是活动尾部。`sw history compact` 默认预览，`--apply --bg` 后台压缩，游标保持稳定；清理需显式 `--prune`。截断 / 校验错误不从 0 重放，过期游标须按 history status 明确选起点。维护细则见仓库 `docs/history.md`。
 
 ### 单任务派发与监督
 

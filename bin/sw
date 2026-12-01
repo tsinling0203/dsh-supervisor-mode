@@ -23,8 +23,10 @@ import argparse
 import ast
 import fnmatch
 import glob
+import gzip
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -129,10 +131,13 @@ def file_lock(path: Path, blocking: bool = True):
 
 
 def append_jsonl(p: Path, obj: dict) -> None:
+    if p.name == "registry.jsonl":
+        return registry_append(p.parent, obj)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
         f.flush()
+        os.fsync(f.fileno())
 
 
 def read_jsonl(p: Path) -> list[dict]:
@@ -148,6 +153,22 @@ def read_jsonl(p: Path) -> list[dict]:
         except Exception:
             pass
     return out
+
+
+def strict_jsonl(p: Path):
+    if not p.exists():
+        return
+    with p.open("rb") as stream:
+        while True:
+            line = stream.readline(1024 * 1024 + 1)
+            if not line:
+                return
+            if len(line) > 1024 * 1024 or not line.endswith(b"\n"):
+                raise ValueError("incomplete or oversized JSONL prevents maintenance: " + str(p))
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("invalid JSONL object prevents maintenance: " + str(p))
+            yield row
 
 
 def registry(h: Path, event: str, meta: dict, **extra) -> None:
@@ -536,9 +557,26 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         with workspace_lease(h, d, meta):
             if load_meta(d).get("state") == "canceled":
                 return 1
-            if n == 1:
+            if meta.get("queue"):
+                records, errors = queue_records(h)
+                blocked = ("blocked_uncertain", "corrupt job metadata") if errors else dependency_gate(h, meta, records)
+                if blocked[0] != "ready":
+                    with file_lock(d / "job.lock"):
+                        meta = load_meta(d)
+                        if meta.get("state") != "canceled":
+                            meta["queue"].update(admission="held", held_reason=blocked[1],
+                                                 attempts=max(0, meta["queue"]["attempts"] - 1),
+                                                 needs_setup=n == 1 or meta["queue"].get("needs_setup", False))
+                            round_rec(meta, n).update(outcome="not_started", ended=now())
+                            save_meta(d, meta)
+                            registry(h, "queue_held", meta, reason=blocked[1])
+                    return 1
+            if n == 1 or (meta.get("queue") or {}).get("needs_setup"):
                 prepare_workspace(h, d, meta)
                 prepare_baseline(h, d, meta)
+                if meta.get("queue"):
+                    meta["queue"].pop("needs_setup", None)
+                    save_meta(d, meta)
             return _run_once(h, d, meta, n, rd, task, session_id, mirror=mirror)
     except BaseException as e:  # 兜底：绝不把 job 留在 running
         if len(load_meta(d).get("rounds") or []) != n:
@@ -916,9 +954,9 @@ def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
     if path == cwd or cwd not in path.parents:
         return False
     relative = path.relative_to(cwd)
-    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues"} or (
+    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues", "history"} or (
         len(relative.parts) == 1 and (
-            path.name in {"config.json", "registry.jsonl", "pipeline.jsonl", "fallback.log", "dashboard.html"}
+            path.name in {"config.json", "registry.jsonl", "registry.lock", "pipeline.jsonl", "fallback.log", "dashboard.html"}
             or path.name.startswith(("agent.", "patrol.", "serve."))))
 
 
@@ -1206,6 +1244,12 @@ def cmd_apply(a) -> int:
         if receipt.get("verdict") != "pass" or receipt.get("workspace") != evidence or \
                 (meta.get("review") or {}).get("verdict") in ("fail", "error"):
             die("delivery evidence is stale or review failed; verify before applying")
+        valid, reason, _ = receipt_gate(h, meta)
+        if not valid:
+            die(reason)
+        valid, reason = review_gate(meta, evidence)
+        if not valid:
+            die(reason)
         previous = load_json(d / "integration.json") or {}
         if previous.get("state") in ("applying", "reverting"):
             die("previous apply is uncertain; inspect its backup before proceeding")
@@ -1239,6 +1283,7 @@ def cmd_apply(a) -> int:
             if a.apply and a.verify_origin:
                 result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
                 previous.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result,
+                                origin_workspace=workspace_evidence(str(origin), h, meta.get("expect") or []),
                                 reverified_at=now(), after={name: file_digest(safe_file(origin, name)) for name in names})
                 write_atomic(d / "integration.json", json.dumps(previous, ensure_ascii=False, indent=2))
                 meta["integration"] = {key: previous[key] for key in ("state", "backup", "origin", "ended")}
@@ -1286,6 +1331,7 @@ def cmd_apply(a) -> int:
         if a.verify_origin:
             result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
             record.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result)
+            record["origin_workspace"] = workspace_evidence(str(origin), h, meta.get("expect") or [])
             record["after"] = {name: file_digest(safe_file(origin, name)) for name in names}
         write_atomic(d / "integration.json", json.dumps(record, ensure_ascii=False, indent=2))
         meta["integration"] = {key: record[key] for key in ("state", "backup", "origin", "ended")}
@@ -1596,8 +1642,10 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
     verdict = "pass" if (code == 0 or accepted_preexisting) and arts_ok and tests_ok and scope_ok and evidence and links_ok else "fail"
     v = {
         "verdict": verdict,
+        "round": len(meta.get("rounds") or []),
         "cmd": cmd,
         "exit": code,
+        "process_exit": gate["process_exit"], "timed_out": gate["timed_out"], "canceled": gate["canceled"],
         "started": gate["started"],
         "ended": now(),
         "stdout_tail": (out or "")[-4000:],
@@ -1786,8 +1834,9 @@ def cmd_inbox(a) -> int:
 def cmd_notify(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
-    meta = load_meta(d)
-    emit_notice(h, d, meta)
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        emit_notice(h, d, meta)
     tpl = delivery_templates(meta)
     print(json.dumps({"job": a.job, "mode": a.mode or "followup",
                       "target": a.target or meta.get("target"),
@@ -3968,9 +4017,17 @@ def _agent_offset(h: Path) -> int:
     f = h / "agent.offset"
     if f.exists():
         return int(f.read_text().strip())
-    reg = h / "registry.jsonl"
-    size = reg.stat().st_size if reg.exists() else 0
-    write_atomic(f, str(size))
+    with file_lock(h / "registry.lock"):
+        layout = history_layout(h)
+        reg = h / "registry.jsonl"
+        physical = reg.stat().st_size if reg.exists() else 0
+        size = layout["active_base"] + physical
+        if physical:
+            with reg.open("rb") as stream:
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    write_atomic(h / "agent.partial", str(size))
+        write_atomic(f, str(size))
     return size
 
 
@@ -3978,37 +4035,38 @@ def agent_tick(h: Path, interval: float = 1.0) -> int:
     """只提交完整且成功处理的行，半条事件留到下次；文件锁防止双消费者。"""
     with file_lock(h / "agent.lock"):
         off_file = h / "agent.offset"
-        reg = h / "registry.jsonl"
         off = _agent_offset(h)
-        if not reg.exists():
-            return 0
-        if off > reg.stat().st_size:
-            off = 0
         cfg = pipeline_config(h)
         count = 0
-        with reg.open("rb") as stream:
-            stream.seek(off)
-            for _ in range(1000):
-                line = stream.readline()
-                if not line.endswith(b"\n"):
-                    break
+        partial = h / "agent.partial"
+        skipping = partial.exists() and int(partial.read_text()) == off
+        lines, _, _ = history_lines(h, off, allow_partial=skipping)
+        for start, end, line in lines:
+            if skipping:
+                write_atomic(off_file, str(end))
+                partial.unlink()
+                skipping = False
+                off = end
+                continue
+            try:
+                ev = json.loads(line)
+                if not isinstance(ev, dict):
+                    raise ValueError("event must be an object")
+            except (ValueError, UnicodeError) as error:
+                append_jsonl(h / "history/invalid.jsonl", {"ts": now(), "error": str(error),
+                             "cursor": start, "end": end, "sha256": hashlib.sha256(line).hexdigest(), "raw_hex": line.hex()})
+                append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": str(error),
+                                                    "offset": off, "kind": "invalid_event"})
+            else:
                 try:
-                    ev = json.loads(line)
-                    if not isinstance(ev, dict):
-                        raise ValueError("event must be an object")
-                except (ValueError, UnicodeError) as error:
-                    append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": str(error),
-                                                        "offset": off, "kind": "invalid_event"})
-                else:
-                    try:
-                        handle_event(h, ev, cfg)
-                    except Exception as error:
-                        append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": repr(error),
-                                                            "job": ev.get("job"), "offset": off})
-                        break
-                    count += 1
-                off = stream.tell()
-                write_atomic(off_file, str(off))
+                    handle_event(h, ev, cfg)
+                except Exception as error:
+                    append_jsonl(h / "pipeline.jsonl", {"ts": now(), "error": repr(error),
+                                                        "job": ev.get("job"), "offset": off})
+                    break
+                count += 1
+            off = end
+            write_atomic(off_file, str(off))
         return count
 
 
@@ -4085,10 +4143,17 @@ def cmd_agent(a) -> int:
 def cmd_prune(a) -> int:
     """只删除 canceled 或超龄的 job 目录，防止 Registry 无限增长。"""
     h = home(a)
+    if not math.isfinite(a.days) or a.days < 0 or getattr(a, "keep", 0) < 0:
+        die("days and keep must be nonnegative")
     cutoff = time.time() - a.days * 86400
     gone = []
     _, _, unread = notice_stats(h)
     records, _ = queue_records(h)
+    for path in (h / "notices").glob("*.jsonl"):
+        list(strict_jsonl(path))  # Corrupt notices must never become implicit acknowledgements.
+    terminal = sorted((meta for meta in records.values() if meta.get("state") in ("settled", "verified", "canceled")),
+                      key=lambda meta: datetime.fromisoformat((meta.get("settled") or meta.get("created") or "1970-01-01T00:00:00+00:00").replace("Z", "+00:00")).timestamp(), reverse=True)
+    newest = {meta["job"] for meta in terminal[:getattr(a, "keep", 0)]}
     referenced = {dep for meta in records.values() for dep in (meta.get("queue") or {}).get("depends_on", [])}
     for d in (h / "jobs").iterdir():
         if not d.is_dir():
@@ -4096,8 +4161,12 @@ def cmd_prune(a) -> int:
         old_enough = d.stat().st_mtime < cutoff
         with file_lock(d / "job.lock"):
             meta = load_meta(d) if (d / "meta.json").exists() else {}
+            if meta.get("job") in newest:
+                continue
+            if any(row.get("job") == meta.get("job") and not row.get("read") for row in strict_jsonl(notice_path(h, meta.get("owner") or "main"))):
+                continue
             if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
-                    meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or job_alive(meta.get("watcher_pid")) or unread.get(meta.get("job")) or meta.get("job") in referenced:
+                    meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")) or queue_action_alive(d, meta) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
             if meta.get("rounds") and any(link["state"] not in ("complete", "failed") for link in observe_links(h, d, meta)):
                 continue
@@ -4323,6 +4392,33 @@ def queue_import(h: Path, batch: str, tasks: list, recover=False, source_fingerp
         return {"batch": batch, "jobs": [t["job"] for t in tasks], "state": "ready"}
 
 
+def receipt_gate(h: Path, meta: dict) -> tuple[bool, str, dict]:
+    """Check the saved gate against actual bytes, without executing commands."""
+    try:
+        receipt = load_json(h / "jobs" / meta["job"] / "verdict.json") or {}
+        evidence = workspace_evidence(meta["cwd"], h, meta.get("expect") or [])
+        valid = (meta.get("state") == "verified" and (meta.get("verdict") or {}).get("verdict") == "pass"
+                 and receipt.get("verdict") == "pass" and receipt.get("workspace") == evidence
+                 and (meta.get("verdict") or {}).get("workspace") == evidence
+                 and receipt.get("cmd") == meta.get("verify_cmd")
+                 and receipt.get("expect", []) == (meta.get("expect") or [])
+                 and receipt.get("round", len(meta.get("rounds") or [])) == len(meta.get("rounds") or []))
+        return bool(valid), "" if valid else "verification receipt is stale; rerun verify", evidence
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return False, "verification evidence unavailable: " + str(error), {}
+
+
+def review_gate(meta: dict, evidence: dict) -> tuple[bool, str]:
+    review = meta.get("review") or {}
+    if review.get("verdict") in ("fail", "error"):
+        return False, "review failed"
+    if (meta.get("queue") or {}).get("require_review") and review.get("verdict") != "pass":
+        return False, "passing review required"
+    if review.get("verdict") == "pass" and (review.get("round") != len(meta.get("rounds") or []) or review.get("workspace") != evidence):
+        return False, "review receipt is stale; rerun review"
+    return True, ""
+
+
 def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
     queue = meta.get("queue") or {}
     links_ok, links_reason = linked_gate(h, h / "jobs" / meta["job"], meta)
@@ -4336,17 +4432,28 @@ def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
         return "awaiting_review", "review has not committed a conclusion"
     if job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")):
         return "waiting", "dependency is still settling"
+    valid, reason, evidence = receipt_gate(h, meta)
+    if not valid:
+        return "awaiting_verification", reason
     review = (meta.get("review") or {}).get("verdict")
     if review in ("fail", "error"):
         return "blocked_failure", "review failed"
     if queue.get("require_review") and review != "pass":
         return "awaiting_review", "passing review required"
-    if queue.get("require_confirmation") and (meta.get("confirmation") or {}).get("round") != len(meta.get("rounds") or []):
+    valid, reason = review_gate(meta, evidence)
+    if not valid:
+        return "awaiting_review", reason
+    if queue.get("require_confirmation") and ((meta.get("confirmation") or {}).get("round") != len(meta.get("rounds") or []) or (meta.get("confirmation") or {}).get("workspace") != evidence):
         return "awaiting_confirmation", "explicit confirmation required"
     if queue.get("integration_required"):
         record = load_json(h / "jobs" / meta["job"] / "integration.json") or {}
         if record.get("state") != "verified" or record.get("round") != len(meta.get("rounds") or []) or record.get("workspace") != (meta.get("verdict") or {}).get("workspace"):
             return "awaiting_integration", "apply --apply --verify-origin required"
+        try:
+            if record.get("origin") != meta.get("origin_cwd") or record.get("origin_workspace") != workspace_evidence(meta["origin_cwd"], h, meta.get("expect") or []):
+                return "awaiting_integration", "origin verification receipt is stale; reverify origin"
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return "awaiting_integration", "origin evidence unavailable: " + str(error)
     return "complete", ""
 
 
@@ -4397,7 +4504,9 @@ def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
         if (meta.get("review") or {}).get("verdict") in ("fail", "error"):
             return "failed", "review failed"
         return queue_gate(h, meta)
-    if queue["admission"] != "pending":
+    if queue["admission"] == "held" and (job_alive(meta.get("watcher_pid")) or job_alive(meta.get("launcher_pid"))):
+        return "settling", "worker activation was held before execution"
+    if queue["admission"] not in ("pending", "held"):
         if job_alive(meta.get("watcher_pid")) or job_alive(meta.get("launcher_pid")):
             return "admitted", "waiting for worker activation"
         return "uncertain", "admission persisted; process outcome is unknown, no automatic resubmission"
@@ -4409,7 +4518,11 @@ def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
         return "import_pending", "batch import has not committed"
     if meta.get("retired"):
         return "retired", "unretire before admission"
-    for dependency in queue["depends_on"]:
+    return dependency_gate(h, meta, records)
+
+
+def dependency_gate(h: Path, meta: dict, records: dict) -> tuple[str, str]:
+    for dependency in meta["queue"]["depends_on"]:
         other = records.get(dependency)
         if other is None:
             return "blocked_missing", "missing dependency: " + dependency
@@ -4712,7 +4825,8 @@ def cmd_doctor(a) -> int:
         "env_keys": [k for k in ("DEEPSEEK_API_KEY", "OPENCODE_GO_API_KEY",
                                  "QWEN_TOKEN_PLAN_CN_API_KEY") if os.environ.get(k)],
         "jobs": len([p for p in (h / "jobs").iterdir() if p.is_dir()]) if (h / "jobs").exists() else 0,
-        "registry_lines": len(read_jsonl(h / "registry.jsonl")),
+        "registry_lines": None,
+        "history": history_status(h),
         "python": sys.version.split()[0],
     }
     ok = bool(dsh) and bool(refs or info["env_keys"])
@@ -4774,40 +4888,331 @@ def request_command(a) -> int:
     return code
 
 
+HISTORY_SEGMENT_BYTES = 8 * 1024 * 1024
+
+
+def content_sha(path: Path) -> str:
+    value = hashlib.sha256()
+    if path.exists():
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                value.update(block)
+    return value.hexdigest()
+
+
+def history_checkpoint(path: Path) -> dict:
+    size = path.stat().st_size if path.exists() else 0
+    tail = b""
+    if size:
+        with path.open("rb") as stream:
+            stream.seek(max(0, size - 4096))
+            tail = stream.read(4096)
+    return {"size": size, "tail_sha256": hashlib.sha256(tail).hexdigest()}
+
+
+def validate_history_layout(layout: dict) -> None:
+    if not isinstance(layout, dict) or type(layout.get("v")) is not int or layout["v"] != 1 or type(layout.get("first")) is not int or type(layout.get("active_base")) is not int or not 0 <= layout["first"] <= layout["active_base"] or not isinstance(layout.get("segments"), list):
+        raise ValueError("invalid event history layout")
+    end = layout["first"]
+    for segment in layout["segments"]:
+        if not isinstance(segment, dict) or not isinstance(segment.get("file"), str) or not re.fullmatch(r"[0-9]+-[0-9]+-[a-f0-9]{12}\.jsonl\.gz", segment["file"]) or type(segment.get("start")) is not int or type(segment.get("end")) is not int or segment["start"] != end or not 0 < segment["end"] - segment["start"] <= HISTORY_SEGMENT_BYTES or not isinstance(segment.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", segment["sha256"]):
+            raise ValueError("invalid or noncontiguous event segment")
+        end = segment["end"]
+    if end != layout["active_base"]:
+        raise ValueError("event history has an unexplained gap")
+    checkpoint = layout.get("checkpoint")
+    if checkpoint is not None and (not isinstance(checkpoint, dict) or type(checkpoint.get("size")) is not int or checkpoint["size"] < 0 or not isinstance(checkpoint.get("tail_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", checkpoint["tail_sha256"])):
+        raise ValueError("invalid history checkpoint")
+
+
+def history_layout(h: Path) -> dict:
+    """Caller holds registry.lock. Recover a journal before any read/append."""
+    directory = h / "history"
+    directory.mkdir(exist_ok=True)
+    active, layout_path, journal = h / "registry.jsonl", directory / "layout.json", directory / "rotation.json"
+    if journal.exists():
+        record = bounded_json(journal, 16 * 1024 * 1024)
+        fields(record, ("stage", "old_sha256", "new_sha256", "layout"))
+        validate_history_layout(record["layout"])
+        if any(not isinstance(record[key], str) or not re.fullmatch(r"[a-f0-9]{64}", record[key]) for key in ("old_sha256", "new_sha256")):
+            raise ValueError("invalid history rotation digest")
+        if not isinstance(record.get("stage"), str) or not re.fullmatch(r"active-[a-f0-9]{32}\.jsonl", record["stage"]):
+            raise ValueError("invalid history recovery stage")
+        actual = content_sha(active)
+        if actual == record["old_sha256"]:
+            stage = directory / record["stage"]
+            if content_sha(stage) != record["new_sha256"] or not stage.is_file():
+                raise ValueError("history rotation stage is missing or damaged")
+            os.replace(stage, active)
+        elif actual != record["new_sha256"]:
+            raise ValueError("history changed during interrupted rotation; inspect rotation.json")
+        write_atomic(layout_path, json.dumps(record["layout"]))
+        journal.unlink()
+    layout = bounded_json(layout_path, 16 * 1024 * 1024) if layout_path.exists() else {"v": 1, "first": 0, "active_base": 0, "segments": []}
+    validate_history_layout(layout)
+    checkpoint = layout.get("checkpoint")
+    if checkpoint:
+        size = active.stat().st_size if active.exists() else 0
+        if size < checkpoint["size"]:
+            raise ValueError("active event history was truncated; no automatic replay")
+        if checkpoint["size"]:
+            with active.open("rb") as stream:
+                stream.seek(max(0, checkpoint["size"] - 4096))
+                tail = stream.read(min(4096, checkpoint["size"]))
+            if hashlib.sha256(tail).hexdigest() != checkpoint["tail_sha256"]:
+                raise ValueError("active event history checkpoint changed; inspect history before resuming")
+    else:
+        layout["checkpoint"] = history_checkpoint(active)
+        write_atomic(layout_path, json.dumps(layout))
+    return layout
+
+
+def registry_append(h: Path, obj: dict) -> None:
+    data = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+    if len(data) > 1024 * 1024:
+        raise ValueError("event exceeds 1 MiB")
+    h.mkdir(parents=True, exist_ok=True)
+    with file_lock(h / "registry.lock"):
+        layout = history_layout(h)
+        active = h / "registry.jsonl"
+        with active.open("ab") as stream:
+            if stream.tell():
+                with active.open("rb") as previous:
+                    previous.seek(-1, os.SEEK_END)
+                    if previous.read(1) != b"\n":
+                        raise ValueError("incomplete event tail; complete or inspect it before appending")
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        layout["checkpoint"] = history_checkpoint(active)
+        write_atomic(h / "history/layout.json", json.dumps(layout))
+
+
+def history_segment(h: Path, segment: dict) -> bytes:
+    path = h / "history" / segment["file"]
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("event segment missing or redirected: " + segment["file"])
+    try:
+        with gzip.open(path, "rb") as stream:
+            data = stream.read(segment["end"] - segment["start"] + 1)
+    except (OSError, EOFError) as error:
+        raise ValueError("damaged event segment: " + segment["file"]) from error
+    if len(data) != segment["end"] - segment["start"] or hashlib.sha256(data).hexdigest() != segment["sha256"] or not data.endswith(b"\n"):
+        raise ValueError("event segment integrity check failed: " + segment["file"])
+    return data
+
+
+def history_lines(h: Path, cursor: int, max_lines=1000, allow_partial=False, _locked=False) -> tuple[list, int, int]:
+    """Virtual byte cursors survive compression; caller never retains open fds."""
+    with (nullcontext() if _locked else file_lock(h / "registry.lock")):
+        layout = history_layout(h)
+        active = h / "registry.jsonl"
+        total = layout["active_base"] + (active.stat().st_size if active.exists() else 0)
+        if cursor < layout["first"]:
+            raise ValueError(f"event cursor expired; first available cursor is {layout['first']}")
+        if cursor > total:
+            raise ValueError("event history was truncated; choose a new cursor explicitly")
+        parts = layout["segments"] + [{"start": layout["active_base"], "end": total}]
+        lines, scanned = [], 0
+        for part in parts:
+            if cursor >= part["end"]:
+                continue
+            stream = io.BytesIO(history_segment(h, part)) if "file" in part else active.open("rb")
+            with stream:
+                relative = cursor - part["start"]
+                if relative:
+                    stream.seek(relative - 1)
+                    if stream.read(1) != b"\n" and not allow_partial:
+                        raise ValueError("cursor must point to an event boundary")
+                stream.seek(relative)
+                while len(lines) < max_lines and scanned < 2 * 1024 * 1024:
+                    start = part["start"] + stream.tell()
+                    line = stream.readline(1024 * 1024 + 1)
+                    if len(line) > 1024 * 1024:
+                        raise ValueError("event exceeds 1 MiB")
+                    if not line.endswith(b"\n"):
+                        break
+                    cursor = part["start"] + stream.tell()
+                    scanned += len(line)
+                    lines.append((start, cursor, line))
+            if len(lines) >= max_lines or scanned >= 2 * 1024 * 1024:
+                break
+        return lines, total, layout["first"]
+
+
+def history_status(h: Path) -> dict:
+    with file_lock(h / "registry.lock"):
+        layout = history_layout(h)
+        active = h / "registry.jsonl"
+        return {"first_cursor": layout["first"], "end_cursor": layout["active_base"] + (active.stat().st_size if active.exists() else 0),
+                "active_bytes": active.stat().st_size if active.exists() else 0,
+                "segments": len(layout["segments"]), "compressed_bytes": sum((h / "history" / row["file"]).stat().st_size for row in layout["segments"]),
+                "agent_cursor": int((h / "agent.offset").read_text()) if (h / "agent.offset").exists() else None}
+
+
+def history_compact(h: Path, apply=False, prune=False, keep=8, days=7) -> dict:
+    if keep < 1 or not math.isfinite(days) or days < 0:
+        raise ValueError("keep-segments must be positive; days must be nonnegative")
+    directory = h / "history"
+    directory.mkdir(exist_ok=True)
+    with file_lock(directory / "maintenance.lock", blocking=False), file_lock(h / "agent.lock"), file_lock(h / "registry.lock"):
+        layout = history_layout(h)
+        active = h / "registry.jsonl"
+        planned, size, partial = [], 0, 0
+        if active.exists():
+            with active.open("rb") as stream:
+                chunk = 0
+                while True:
+                    line = stream.readline(1024 * 1024 + 1)
+                    if len(line) > 1024 * 1024:
+                        raise ValueError("oversized event prevents compaction")
+                    if not line or not line.endswith(b"\n"):
+                        partial = len(line)
+                        break
+                    if chunk and chunk + len(line) > HISTORY_SEGMENT_BYTES:
+                        planned.append((size, chunk)); size += chunk; chunk = 0
+                    chunk += len(line)
+                if chunk:
+                    planned.append((size, chunk)); size += chunk
+        result = {"applied": apply, "archive_bytes": size, "new_segments": len(planned), "partial_tail_bytes": partial,
+                  "pruned": [], "protected": []}
+        virtual = {}
+        logical_end = layout["active_base"] + (active.stat().st_size if active.exists() else 0)
+        if size:
+            updated = {**layout, "segments": list(layout["segments"])}
+            offset = layout["active_base"]
+            for start, length in planned:
+                with active.open("rb") as source:
+                    source.seek(start)
+                    data = source.read(length)
+                if len(data) != length:
+                    raise ValueError("active history changed while rotating")
+                filename = f"{offset}-{offset + len(data)}-{hashlib.sha256(data).hexdigest()[:12]}.jsonl.gz"
+                virtual[filename] = (start, length)
+                if apply:
+                    with (directory / filename).open("wb") as out:
+                        with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as zipped:
+                            zipped.write(data)
+                        out.flush(); os.fsync(out.fileno())
+                updated["segments"].append({"start": offset, "end": offset + len(data), "file": filename,
+                                             "sha256": hashlib.sha256(data).hexdigest(), "created": now()})
+                offset += len(data)
+            updated["active_base"] = offset
+            if apply:
+                stage = directory / ("active-" + uuid.uuid4().hex + ".jsonl")
+                with active.open("rb") as source, stage.open("wb") as out:
+                    source.seek(size); shutil.copyfileobj(source, out); out.flush(); os.fsync(out.fileno())
+                updated["checkpoint"] = history_checkpoint(stage)
+                journal = {"old_sha256": content_sha(active), "new_sha256": content_sha(stage),
+                           "stage": stage.name, "layout": updated}
+                write_atomic(directory / "rotation.json", json.dumps(journal))
+                layout = history_layout(h)
+            else:
+                layout = updated
+        if prune:
+            records, errors = queue_records(h)
+            checkpoint = h / "agent.offset"
+            if errors or not checkpoint.exists():
+                result["protected"].append("corrupt metadata or missing consumer checkpoint")
+                return result
+            consumed = int(checkpoint.read_text())
+            if not layout["first"] <= consumed <= logical_end:
+                raise ValueError("consumer checkpoint is outside retained history; pruning refused")
+            history_lines(h, consumed, max_lines=0, _locked=True)
+            unread = set()
+            for path in (h / "notices").glob("*.jsonl"):
+                for row in strict_jsonl(path):
+                    if not row.get("read"):
+                        unread.add(row.get("job"))
+            referenced = {dep for meta in records.values() for dep in (meta.get("queue") or {}).get("depends_on", [])}
+            remove = []
+            for segment in layout["segments"][:-keep]:
+                if segment["end"] > consumed or datetime.fromisoformat(segment["created"]).timestamp() > time.time() - days * 86400:
+                    break
+                protected = None
+                if not apply and segment["file"] in virtual:
+                    start, length = virtual[segment["file"]]
+                    with active.open("rb") as source:
+                        source.seek(start); data = source.read(length)
+                else:
+                    data = history_segment(h, segment)
+                for line in data.splitlines():
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError("invalid event prevents pruning")
+                    identity = event.get("job")
+                    # Existing records retain their lifecycle history, including
+                    # active, pinned, uncertain and externally linked work. Use
+                    # guarded job pruning first; history cleanup never races a
+                    # terminal record becoming active again.
+                    if identity in unread or identity in referenced or identity in records:
+                        protected = identity or "protected worker"
+                        break
+                if protected:
+                    result["protected"].append(protected); break
+                remove.append(segment)
+            if remove:
+                layout.update(first=remove[-1]["end"], segments=layout["segments"][len(remove):])
+                if apply:
+                    write_atomic(directory / "layout.json", json.dumps(layout))
+                for segment in remove:
+                    if apply:
+                        (directory / segment["file"]).unlink()
+                    result["pruned"].append(segment["file"])
+        return result
+
+
+def cmd_history(a) -> int:
+    h = home(a)
+    if a.action == "status":
+        result = history_status(h)
+    elif a.bg:
+        directory = h / "history"
+        directory.mkdir(exist_ok=True)
+        output = directory / ("maintenance-" + uuid.uuid4().hex + ".json")
+        argv = ["history", "compact", "--keep-segments", str(a.keep_segments), "--days", str(a.days), "--out", str(output)]
+        if a.apply:
+            argv.append("--apply")
+        if a.prune:
+            argv.append("--prune")
+        result = {"pid": _spawn_bg(h, argv, output.with_suffix(".log")), "file": str(output)}
+    else:
+        try:
+            result = history_compact(h, a.apply, a.prune, a.keep_segments, a.days)
+        except (OSError, ValueError) as error:
+            if a.out:
+                output = Path(a.out).expanduser()
+                output.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(output, json.dumps({"state": "error", "requested_apply": a.apply, "error": str(error),
+                                                "inspect": str(h / "history"), "ended": now()}))
+            raise
+        if a.out:
+            output = Path(a.out).expanduser()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(output, json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def event_page(h: Path, cursor: int = 0, limit: int = 100, job=None, owner=None) -> dict:
     if cursor < 0 or not 1 <= limit <= 500:
         raise ValueError("cursor must be nonnegative; limit must be 1..500")
-    path = h / "registry.jsonl"
-    size = path.stat().st_size if path.exists() else 0
-    if cursor > size:
-        raise ValueError("event history was truncated; choose a new cursor explicitly")
-    events, scanned = [], 0
-    if not path.exists():
-        return {"events": [], "cursor": 0, "has_more": False}
-    with path.open("rb") as stream:
-        if cursor:
-            stream.seek(cursor - 1)
-            if stream.read(1) != b"\n":
-                raise ValueError("cursor must point to an event boundary")
-        stream.seek(cursor)
-        while len(events) < limit and scanned < 1000:
-            start = stream.tell()
-            line = stream.readline(1024 * 1024 + 1)
-            if len(line) > 1024 * 1024:
-                raise ValueError("event exceeds 1 MiB")
-            if not line.endswith(b"\n"):
-                break
-            try:
-                event = json.loads(line)
-                if not isinstance(event, dict):
-                    raise ValueError("event is not an object")
-            except (ValueError, UnicodeError) as error:
-                raise ValueError(f"invalid event at byte {start}: {error}")
-            cursor = stream.tell()
-            scanned += 1
-            if (not job or event.get("job") == job) and (not owner or event.get("owner") == owner):
-                events.append(event)
-    return {"events": events, "cursor": cursor, "has_more": cursor < size}
+    lines, total, first = history_lines(h, cursor)
+    events = []
+    for start, end, line in lines:
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("event is not an object")
+        except (ValueError, UnicodeError) as error:
+            raise ValueError(f"invalid event at byte {start}: {error}")
+        cursor = end
+        if (not job or event.get("job") == job) and (not owner or event.get("owner") == owner):
+            events.append(event)
+        if len(events) >= limit:
+            break
+    return {"events": events, "cursor": cursor, "has_more": cursor < total,
+            "first_cursor": first, "end_cursor": total}
 
 
 def cmd_events(a) -> int:
@@ -4842,6 +5247,12 @@ def cmd_confirm(a) -> int:
             die("confirmation requires passing verification and no failed review")
         if (meta.get("queue") or {}).get("require_review") and (meta.get("review") or {}).get("verdict") != "pass":
             die("queue contract requires passing review before confirmation")
+        valid, reason, evidence = receipt_gate(h, meta)
+        if not valid:
+            die(reason)
+        valid, reason = review_gate(meta, evidence)
+        if not valid:
+            die(reason)
         links_ok, links_reason = linked_gate(h, d, meta)
         if not links_ok:
             die("linked jobs prevent confirmation: " + links_reason)
@@ -5083,6 +5494,15 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--cursor", type=int, default=0)
     sp.add_argument("--limit", type=int, default=100)
 
+    sp = add("history", cmd_history, "事件分段压缩与受保护的显式清理，游标跨压缩保持稳定")
+    sp.add_argument("action", choices=["status", "compact"])
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--prune", action="store_true")
+    sp.add_argument("--keep-segments", type=positive, default=8)
+    sp.add_argument("--days", type=float, default=7)
+    sp.add_argument("--bg", action="store_true")
+    sp.add_argument("--out", default=None)
+
     sp = add("admin", cmd_admin, "固定、归档、退役及逆操作；保留会话文件")
     sp.add_argument("job")
     sp.add_argument("action", choices=["pin", "unpin", "archive", "unarchive", "retire", "unretire"])
@@ -5166,6 +5586,7 @@ def main(argv: list[str]) -> int:
 
     sp = add("prune", cmd_prune, "清理旧 job")
     sp.add_argument("--days", type=float, default=7)
+    sp.add_argument("--keep", type=int, default=0, help="无论年龄都保留最新 N 个终态任务")
     sp.add_argument("--dry-run", action="store_true")
 
     add("doctor", cmd_doctor, "环境自检")

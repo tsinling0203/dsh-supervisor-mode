@@ -71,6 +71,7 @@ sequenceDiagram
 ~/.dsh/workers/
 ├── config.json           worker defaults · patrol · pipeline rules
 ├── registry.jsonl        dispatch start settle verify review continue stalled reaped fallback
+├── history/              gzip segments · layout.json (logical ranges) · rotation.json (recovery) · invalid.jsonl
 ├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md (read-only)
 ├── jobs/<job>/
 │   ├── meta.json         state machine + session_id + rounds[] + verdict + review
@@ -98,6 +99,8 @@ agent  ─► gate fail   → continue once
 Guards learned the hard way: the event consumer starts at the end of `registry.jsonl`
 (never replays history), only handles events younger than 15 minutes with a settled state,
 and `sw plan` / `sw review` default to `--bg` so they never block the conversation.
+
+After compression, registry is the active tail; the agent and event API use stable logical byte cursors across segments. Maintenance journals switches before replacing active data and protects consumer positions, retained jobs and unread notices. Dependency admission and activation recheck current file, review and origin receipts. See the [maintenance guide](history.en.md).
 
 ## 5. Engines
 

@@ -93,4 +93,4 @@ Partial-import recovery requires the original configuration. Unrecognized job di
 
 Managed `continue` requeues instead of launching immediately. Pipeline continuation and quota fallback cannot bypass admission. Manual retry may exceed the automatic budget, while still respecting capacity. Prune preserves records referenced by queued dependencies; a subsequent sweep may remove parents after referring records are gone.
 
-JSON contracts and job records are authoritative. Exported Markdown is a read-only view; edits do not change the pool. Queue status is not paginated yet. Event compaction, long-term maintenance and panel pagination remain in the acceptance ledger.
+JSON contracts and job records are authoritative. Exported Markdown is a read-only view; edits do not change the pool. See the [maintenance guide](history.en.md) for receipt freshness and segmented event compression. Queue status pagination, notice indexes, general log maintenance and panel pagination remain on the acceptance ledger.

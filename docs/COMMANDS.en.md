@@ -61,6 +61,17 @@ Batch replay does not redispatch. See the [task pool guide](queue.en.md) for JSO
 
 ## Observe
 
+### History maintenance
+
+| Command | Purpose |
+|---|---|
+| `sw history status` | Available cursor range, active bytes, compressed segments and consumer position |
+| `sw history compact [--apply] [--bg]` | Preview by default; segment/gzip compression preserving logical byte cursors |
+| `sw history compact --prune --keep-segments 8 --days 7 [--apply] [--bg]` | Remove only consumed oldest prefix segments without retained-job/unread-notice protection |
+| `sw prune --days 7 --keep 20 [--dry-run]` | Guarded job cleanup retaining the newest N terminal jobs; corrupt notices prevent deletion |
+
+Stale dependency evidence appears as awaiting_verification / awaiting_review / awaiting_integration. Activation rechecks can hold a not_started round without executing it. Added origin files also expire integration evidence. See the [maintenance guide](history.en.md) for workflow, background results and recovery limits.
+
 ### Structured reports and external work
 
 | Command | Purpose |
@@ -192,7 +203,7 @@ Inspect status/wait/events before making another side-effect request. Dispatch r
 Notice IDs depend on job, owner, round and conclusion. Duplicate cleanup/notify calls deduplicate; a new conclusion can produce a new notice.
 Writers and acknowledgements share a lock. Legacy read flags remain supported; old notices without IDs can use bulk `--ack`.
 `/events.json?job=...&owner=...&cursor=0&limit=100` provides the same read-only query without advancing the agent cursor.
-Byte cursors require an untruncated append log and do not survive compaction. Exact owner filtering is not HTTP authentication.
+Logical byte cursors survive history compact. Explicitly deleted ranges expire; truncation/checkpoint failures never reset consumption automatically. Exact owner filtering is not HTTP authentication.
 Prune protects active, verifying, watched, pinned and unread records. See the [capability comparison](reference-integration.en.md) for adopted and deferred functionality.
 
 ## Engines & quota
@@ -235,7 +246,7 @@ Events from earlier rounds or canceled jobs cannot trigger another round. Settle
 
 ## Ops
 
-`sw doctor` · `sw cancel <job>` · `sw reap` · `sw prune [--days 7] [--dry-run]`
+`sw doctor` · `sw cancel <job>` · `sw reap` · `sw prune [--days 7] [--keep 0] [--dry-run]`
 
 On POSIX, new workers have independent process groups. Cancellation and timeout send TERM, wait up to two seconds, then send KILL.
 A mismatched recorded PID start identity prevents signaling. Legacy jobs without process group records signal only their PID.
