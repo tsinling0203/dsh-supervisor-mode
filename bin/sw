@@ -325,64 +325,32 @@ def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
     d = h / "jobs" / job
     if d.exists():
         die(f"job already exists: {job}")
-    d.mkdir(parents=True)
     cwd = Path(a.cwd or os.getcwd()).expanduser().resolve()
     if not cwd.is_dir():
         die(f"cwd not a directory: {cwd}")
-    cfg_all = {}
+    d.mkdir(parents=True)
     try:
-        cfg_all = json.loads((h / "config.json").read_text("utf-8")) or {}
-    except Exception:
-        cfg_all = {}
-    auto = bool((cfg_all.get("worker") or {}).get("autoTier", True))
-    tier = tier_reason = None
-    explicit = (getattr(a, "agent", None) or getattr(a, "patch", None)
-                or getattr(a, "provider", None))
-    if auto and not explicit:
-        tier, auto_agent, auto_patch = auto_tier(a.task)
-        a.agent = auto_agent
-        a.patch = resolve_patch(h, auto_patch) if auto_patch else None
-        tier_reason = "auto"
-    prov = getattr(a, "provider", None) or (cfg_all.get("worker") or {}).get("provider")
-    want_model = getattr(a, "model", None)
-    want_effort = getattr(a, "effort", None)
-    if not getattr(a, "patch", None) and prov and prov in PROVIDERS:
-        spec = PROVIDERS[prov]
-        if spec["agent"] == "codex":
-            a.agent = "codex"
-        else:
-            a.agent = "dsh"
-            a.patch = write_provider_overlay(d, prov, model=want_model, effort=want_effort)
-        tier_reason = f"provider:{prov}"
-    elif (not getattr(a, "patch", None)) and (want_model or want_effort) and \
-            (getattr(a, "agent", None) or "dsh") == "dsh":
-        # 只给了 --model / --effort：用默认线路生成一份 overlay
-        base = (cfg_all.get("worker") or {}).get("provider") or "opencode"
-        a.patch = write_provider_overlay(d, base, model=want_model, effort=want_effort)
-        tier_reason = f"model:{want_model or base}"
-    wd = worker_defaults(h)
-    wd = worker_defaults(h, getattr(a, "agent", None) or wd["agent"])
+        settings = execution_settings(h, d, a, a.task)
+    except BaseException:
+        shutil.rmtree(d)
+        raise
     owner = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
-    patch = getattr(a, "patch", None) or wd.get("patch") or default_patch(h)
     meta = {
         "job": job, "owner": owner, "target": a.target or owner,
         "state": "queued", "outcome": None, "task": a.task,
         "created": now(), "started": None, "settled": None,
         "cwd": str(cwd),
-        "patch": patch,
         "verify_cmd": a.verify, "expect": a.expect or [],
         "timeout": a.timeout, "session_id": None, "rounds": [],
         "result": None, "verdict": None, "pid": None,
         "mode": getattr(a, "mode", "run"),
-        "tier": tier, "tier_reason": tier_reason,
-        "agent": getattr(a, "agent", None) or wd["agent"],
-        "model": getattr(a, "model", None) or wd["model"],
-        "effort": getattr(a, "effort", None) or wd["effort"],
-        "sandbox": getattr(a, "sandbox", None) or wd["sandbox"],
-        "agent_name": wd.get("agentName"),
+        **settings,
         "protect_tests": bool(getattr(a, "protect_tests", False)),
         "baseline": bool(getattr(a, "baseline", False)),
-        "snapshot": bool(getattr(a, "snapshot", False) or getattr(a, "baseline", False) or getattr(a, "scope", None)),
+        "snapshot": bool(getattr(a, "snapshot", False) or getattr(a, "baseline", False) or getattr(a, "scope", None) or getattr(a, "isolate", None)),
+        "origin_cwd": str(cwd),
+        "isolation": {"mode": getattr(a, "isolate", None), "state": "pending"} if getattr(a, "isolate", None) else None,
+        "share_dependencies": getattr(a, "share_dependency", None) or [],
         "scope": getattr(a, "scope", None) or [],
         "exclusive": bool(getattr(a, "exclusive", False)),
         "strict_tests": bool(getattr(a, "strict_tests", False)),
@@ -554,6 +522,7 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             if load_meta(d).get("state") == "canceled":
                 return 1
             if n == 1:
+                prepare_workspace(h, d, meta)
                 prepare_baseline(h, d, meta)
             return _run_once(h, d, meta, n, rd, task, session_id, mirror=mirror)
     except BaseException as e:  # 兜底：绝不把 job 留在 running
@@ -607,7 +576,8 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         cmd = cmd + [prompt]
         stdin_arg = subprocess.DEVNULL
     else:
-        stdin_arg = subprocess.PIPE
+        (rd / "stdin.md").write_text(task + "\n", "utf-8")
+        stdin_arg = (rd / "stdin.md").open("r", encoding="utf-8")
     # stdout 直接落文件：子进程（chromium 等）继承 fd 也不会把读循环吊死
     env_worker = agent_env(meta)        # 含 PWD 与引擎专属 env（codex 代理）
     try:
@@ -629,14 +599,10 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         err.close()
         ev_out.close()
         raise
+    finally:
+        if hasattr(stdin_arg, "close"):
+            stdin_arg.close()
     registry(h, "start", meta, round=n, pid=proc.pid, session=session_id)
-
-    if stdin_arg is subprocess.PIPE:
-        try:
-            proc.stdin.write(task if task.endswith("\n") else task + "\n")
-            proc.stdin.close()
-        except Exception:
-            pass
 
     final_text = ""
     turn_error = None
@@ -894,7 +860,7 @@ def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
     if path == cwd or cwd not in path.parents:
         return False
     relative = path.relative_to(cwd)
-    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases"} or (
+    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues"} or (
         len(relative.parts) == 1 and (
             path.name in {"config.json", "registry.jsonl", "pipeline.jsonl", "fallback.log", "dashboard.html"}
             or path.name.startswith(("agent.", "patrol.", "serve."))))
@@ -1093,6 +1059,220 @@ def copy_snapshot_file(source: Path, target: Path) -> None:
         target.symlink_to(os.readlink(str(source)))
     else:
         shutil.copy2(str(source), str(target), follow_symlinks=False)
+
+
+def git_value(root: Path, args: list[str]) -> str:
+    result = subprocess.run(["git", *args], cwd=str(root), capture_output=True,
+                            text=True, timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if result.returncode:
+        raise ValueError("git operation failed: " + result.stderr.strip()[-1000:])
+    return result.stdout.strip()
+
+
+def prepare_workspace(h: Path, d: Path, meta: dict) -> None:
+    isolation = meta.get("isolation")
+    if not isolation or isolation.get("state") == "ready":
+        return
+    origin, workspace = Path(meta["cwd"]).resolve(), d / "workspace"
+    before = capture_manifest(h, meta)
+    mode = isolation["mode"]
+    if workspace.exists():
+        raise ValueError("incomplete isolated workspace exists; inspect it before creating a new job")
+    if mode == "git":
+        top = Path(git_value(origin, ["rev-parse", "--show-toplevel"])).resolve()
+        if top != origin:
+            raise ValueError("--isolate git requires the repository root as cwd")
+        isolation.update(head=git_value(origin, ["rev-parse", "HEAD"]),
+                         branch=git_value(origin, ["rev-parse", "--abbrev-ref", "HEAD"]))
+        git_value(origin, ["worktree", "add", "--detach", str(workspace), isolation["head"]])
+        # 删除开工时实际已删的跟踪文件，保留真实脏工作区，不把 HEAD 当作文件基线。
+        for path in workspace_paths(workspace, h):
+            name = str(path.relative_to(workspace))
+            if name not in before["files"] and not (origin / name).exists() and not (origin / name).is_symlink():
+                target = safe_file(workspace, name)
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+    else:
+        workspace.mkdir()
+    for name, digest in before["files"].items():
+        target = safe_file(workspace, name)
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                raise ValueError(f"workspace file/directory conflict: {name}")
+            target.unlink()
+        copy_snapshot_file(safe_file(origin, name), target)
+        if file_digest(target) != digest:
+            raise ValueError(f"origin changed during workspace setup: {name}")
+    for name in meta.get("share_dependencies") or []:
+        source, target = safe_file(origin, name), safe_file(workspace, name)
+        if not source.is_dir() or source.is_symlink():
+            raise ValueError(f"dependency must be an existing directory: {name}")
+        if not target.exists() and not target.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source, target_is_directory=True)
+    write_atomic(d / "origin-manifest.json", json.dumps(before, ensure_ascii=False, indent=2))
+    isolation.update(state="ready", path=str(workspace))
+    meta["cwd"] = str(workspace)
+    save_meta(d, meta)
+    registry(h, "workspace_ready", meta, origin=str(origin), mode=mode)
+
+
+def cmd_apply(a) -> int:
+    """把已验收隔离交付应用回真实开工目录；默认预览且拒绝所有冲突。"""
+    h = home(a)
+    d = job_dir(h, a.job)
+    initial = load_meta(d)
+    origin = Path(initial.get("origin_cwd") or initial["cwd"]).resolve()
+    lease = {"cwd": str(origin), "exclusive": True}
+    with workspace_lease(h, d, lease, cancelable=False), file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        if not meta.get("isolation") or meta["isolation"].get("state") != "ready":
+            die("apply requires an isolated workspace")
+        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")):
+            die("apply requires a finished, verified worker")
+        receipt = load_json(d / "verdict.json") or {}
+        evidence = workspace_evidence(meta["cwd"], h, meta.get("expect") or [])
+        if receipt.get("verdict") != "pass" or receipt.get("workspace") != evidence or \
+                (meta.get("review") or {}).get("verdict") in ("fail", "error"):
+            die("delivery evidence is stale or review failed; verify before applying")
+        previous = load_json(d / "integration.json") or {}
+        if previous.get("state") in ("applying", "reverting"):
+            die("previous apply is uncertain; inspect its backup before proceeding")
+        if previous.get("state") == "reverted":
+            die("integration was reverted; create a new job before applying again")
+        if previous and previous.get("workspace") != evidence:
+            die("this delivery was already applied; create a new job for further origin integration")
+        before = load_json(d / "origin-manifest.json")
+        if not before or before.get("cwd") != str(origin):
+            die("origin manifest is missing or does not match cwd")
+        current = capture_manifest(h, meta)
+        old, new = before["files"], current["files"]
+        names = sorted(name for name in set(old) | set(new) if old.get(name) != new.get(name))
+        conflicts = []
+        expected = previous.get("after", old)
+        for name in names:
+            target = safe_file(origin, name)
+            if file_digest(target) != expected.get(name, "missing") or (target.is_dir() and not target.is_symlink()):
+                conflicts.append(name)
+        isolation = meta["isolation"]
+        if isolation["mode"] == "git" and (git_value(origin, ["rev-parse", "HEAD"]) != isolation["head"] or
+                git_value(origin, ["rev-parse", "--abbrev-ref", "HEAD"]) != isolation["branch"]):
+            conflicts.append("Git HEAD/branch changed")
+        outside = [name for name in names if meta.get("scope") and not any(
+            fnmatch.fnmatchcase(name, pattern) for pattern in meta["scope"])]
+        conflicts.extend(outside)
+        if conflicts:
+            print(json.dumps({"job": a.job, "applied": False, "conflicts": sorted(set(conflicts))}, ensure_ascii=False))
+            return 1
+        if previous:
+            print(json.dumps({"job": a.job, "applied": True, "replayed": True,
+                              "origin_verified": previous.get("state") == "verified"}, ensure_ascii=False))
+            return 0
+        if not a.apply:
+            print(json.dumps({"job": a.job, "applied": False, "preview": True, "files": names}, ensure_ascii=False))
+            return 0
+        backup = d / ("integration-backup-" + uuid.uuid4().hex[:8])
+        backup.mkdir()
+        stage = backup / "delivery"
+        for name in names:
+            if name in new:
+                target = safe_file(stage, name)
+                copy_snapshot_file(safe_file(Path(meta["cwd"]), name), target)
+                if file_digest(target) != new[name]:
+                    die(f"delivery changed while staging: {name}")
+        if workspace_evidence(meta["cwd"], h, meta.get("expect") or []) != evidence:
+            die("delivery changed while staging; rerun verification")
+        for name in names:
+            path = safe_file(origin, name)
+            if file_digest(path) != old.get(name, "missing"):
+                die(f"origin changed while preparing backup: {name}")
+            if path.exists() or path.is_symlink():
+                copy_snapshot_file(path, safe_file(backup / "files", name))
+                if file_digest(safe_file(backup / "files", name)) != old[name]:
+                    die(f"origin changed during backup: {name}")
+        record = {"state": "applying", "started": now(), "round": len(meta["rounds"]),
+                  "origin": str(origin), "workspace": evidence, "files": names,
+                  "backup": str(backup), "before": {name: old.get(name, "missing") for name in names},
+                  "after": {name: new.get(name, "missing") for name in names}}
+        write_atomic(backup / "manifest.json", json.dumps(record, ensure_ascii=False, indent=2))
+        write_atomic(d / "integration.json", json.dumps(record, ensure_ascii=False, indent=2))
+        registry(h, "apply_start", meta, origin=str(origin), backup=str(backup))
+        for name in names:
+            target = safe_file(origin, name)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            if name in new:
+                copy_snapshot_file(safe_file(stage, name), target)
+        record.update(state="applied", ended=now(), after={name: file_digest(safe_file(origin, name)) for name in names})
+        if a.verify_origin:
+            result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
+            record.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result)
+            record["after"] = {name: file_digest(safe_file(origin, name)) for name in names}
+        write_atomic(d / "integration.json", json.dumps(record, ensure_ascii=False, indent=2))
+        meta["integration"] = {key: record[key] for key in ("state", "backup", "origin", "ended")}
+        save_meta(d, meta)
+        registry(h, "apply", meta, integration_state=record["state"])
+        print(json.dumps({"job": a.job, "applied": True, "state": record["state"], "files": names, "backup": str(backup)}, ensure_ascii=False))
+        return 1 if record["state"] == "verification_failed" else 0
+
+
+def cmd_unapply(a) -> int:
+    h = home(a)
+    d = job_dir(h, a.job)
+    initial = load_meta(d)
+    origin = Path(initial.get("origin_cwd") or initial["cwd"]).resolve()
+    with workspace_lease(h, d, {"cwd": str(origin), "exclusive": True}, cancelable=False), file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        if meta.get("state") in ("queued", "running") or job_alive(meta.get("watcher_pid")) or job_alive(meta.get("verification_pid")):
+            die("cannot revert integration while the worker or gate is active")
+        record = load_json(d / "integration.json")
+        if not record or record.get("origin") != str(origin) or "after" not in record:
+            die("no integration recovery evidence")
+        uncertain = record["state"] in ("applying", "reverting")
+        if uncertain and not a.ack_uncertain:
+            die("integration is uncertain; inspect the backup, then pass --ack-uncertain to recover")
+        backup = Path(record["backup"])
+        if backup.parent != d or not backup.name.startswith("integration-backup-"):
+            die("invalid integration backup path")
+        conflicts = []
+        isolation = meta.get("isolation") or {}
+        if isolation.get("mode") == "git" and (git_value(origin, ["rev-parse", "HEAD"]) != isolation["head"] or
+                git_value(origin, ["rev-parse", "--abbrev-ref", "HEAD"]) != isolation["branch"]):
+            conflicts.append("Git HEAD/branch changed")
+        for name in record["files"]:
+            path = safe_file(origin, name)
+            current = file_digest(path)
+            expected = {record["before"][name]} if record["state"] == "reverted" else {
+                record["before"][name], record["after"][name], "missing"} if uncertain else {record["after"][name]}
+            if current not in expected or (path.is_dir() and not path.is_symlink()):
+                conflicts.append(name)
+            if record["before"][name] != "missing" and file_digest(safe_file(backup / "files", name)) != record["before"][name]:
+                conflicts.append(name + " (backup changed)")
+        if conflicts:
+            print(json.dumps({"job": a.job, "reverted": False, "conflicts": conflicts}, ensure_ascii=False))
+            return 1
+        if record["state"] == "reverted":
+            print(json.dumps({"job": a.job, "reverted": True, "replayed": True}))
+            return 0
+        if not a.apply:
+            print(json.dumps({"job": a.job, "reverted": False, "preview": True, "files": record["files"]}))
+            return 0
+        record["state"] = "reverting"
+        write_atomic(d / "integration.json", json.dumps(record, ensure_ascii=False, indent=2))
+        registry(h, "unapply_start", meta)
+        for name in record["files"]:
+            path = safe_file(origin, name)
+            if path.exists() or path.is_symlink():
+                path.unlink()
+            if record["before"][name] != "missing":
+                copy_snapshot_file(safe_file(backup / "files", name), path)
+        record.update(state="reverted", reverted_at=now())
+        write_atomic(d / "integration.json", json.dumps(record, ensure_ascii=False, indent=2))
+        meta["integration"] = {"state": "reverted", "backup": str(backup), "origin": str(origin)}
+        save_meta(d, meta)
+        registry(h, "unapply", meta)
+        print(json.dumps({"job": a.job, "reverted": True, "files": record["files"]}))
+    return 0
 
 
 def prepare_baseline(h: Path, d: Path, meta: dict) -> None:
@@ -1571,6 +1751,8 @@ def summarize(d: Path, meta: dict) -> dict:
         "owner": meta.get("owner"),
         "target": meta.get("target"),
         "cwd": meta.get("cwd"),
+        "origin_cwd": meta.get("origin_cwd"), "isolation": meta.get("isolation"),
+        "integration": meta.get("integration"),
         "created": meta.get("created"),
         "settled": meta.get("settled"),
         "session_id": meta.get("session_id"),
@@ -2458,6 +2640,49 @@ PROVIDERS = {
 }
 
 
+def execution_settings(h: Path, d: Path, args, task: str = "") -> dict:
+    """执行、规划、审查使用同一优先级。显式引擎不被默认线路覆盖。"""
+    cfg = (load_json(h / "config.json") or {}).get("worker") or {}
+    explicit_agent = getattr(args, "agent", None)
+    explicit_provider = getattr(args, "provider", None)
+    agent = explicit_agent or cfg.get("agent") or "dsh"
+    provider = explicit_provider or (cfg.get("provider") if agent == "dsh" else None)
+    if provider and provider not in PROVIDERS:
+        raise ValueError(f"unknown configured provider: {provider}")
+    if explicit_provider:
+        selected = PROVIDERS[explicit_provider]["agent"]
+        if explicit_agent and explicit_agent != selected:
+            raise ValueError("--agent and --provider select different engines")
+        agent = selected
+    elif provider and PROVIDERS[provider]["agent"] != agent:
+        if explicit_agent:
+            provider = None
+        else:
+            agent = PROVIDERS[provider]["agent"]
+    defaults = worker_defaults(h, agent)
+    spec = PROVIDERS.get(provider) or {}
+    model = getattr(args, "model", None) or defaults.get("model") or spec.get("model")
+    effort = getattr(args, "effort", None) or defaults.get("effort") or spec.get("effort")
+    patch = getattr(args, "patch", None) or (defaults.get("patch") if not explicit_provider else None)
+    tier, reason = None, None
+    if agent == "dsh" and not patch and (provider or model or effort):
+        provider = provider or "opencode"
+        patch = write_provider_overlay(d, provider, model=model, effort=effort)
+        reason = "provider:" + provider
+        if provider in ("qwen", "opencode"):
+            effort = "high"
+    if agent == "dsh" and not patch and cfg.get("autoTier", True):
+        tier, _, name = auto_tier(task)
+        patch = resolve_patch(h, name)
+        reason = "auto"
+    if agent == "dsh" and not patch:
+        patch = default_patch(h)
+    return {"agent": agent, "model": model, "effort": effort,
+            "sandbox": getattr(args, "sandbox", None) or defaults.get("sandbox"),
+            "patch": patch, "provider": provider, "tier": tier, "tier_reason": reason,
+            "agent_name": defaults.get("agentName")}
+
+
 def write_provider_overlay(d: Path, name: str, model: str | None = None,
                            effort: str | None = None) -> str | None:
     """按 provider 名生成 worker overlay（dsh 引擎用；codex 不需要）。
@@ -2529,7 +2754,7 @@ def cmd_models(a) -> int:
 def resolve_patch(h: Path, name: str) -> str | None:
     """把档位名解析成实际存在的 overlay 路径（$SW_HOME → ~/.dsh/workers → 源码树）。"""
     for base in (h, Path.home() / ".dsh" / "workers",
-                 Path(__file__).resolve().parent.parent / "preset"):
+                 Path(__file__).resolve().parent.parent / "overlays"):
         cand = base / name
         if cand.exists():
             return str(cand)
@@ -2769,9 +2994,17 @@ def cmd__serve(a) -> int:
 # ---------------------------------------------------------------- review / plan（用更聪明的引擎做审查与规划）
 
 def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = None,
-                      sandbox: str = "read-only", timeout: int = 1500) -> dict:
+                      sandbox: str = "read-only", timeout: int = 1500,
+                      effort=None, provider=None, patch=None, h=None, log_dir=None) -> dict:
     """跑一次「只读」agent（codex/claude/dsh），返回最终文本与会话 id。"""
-    meta = {"agent": agent, "cwd": cwd, "model": model, "sandbox": sandbox, "patch": None}
+    h = h or home(argparse.Namespace())
+    log_dir = Path(log_dir) if log_dir else h / "captures" / uuid.uuid4().hex
+    log_dir.mkdir(parents=True, exist_ok=True)
+    options = argparse.Namespace(agent=agent, model=model, effort=effort,
+                                 provider=provider, patch=patch, sandbox=sandbox)
+    meta = {**execution_settings(h, log_dir, options), "cwd": cwd}
+    write_atomic(log_dir / "execution.json", json.dumps(meta, ensure_ascii=False, indent=2))
+    agent = meta["agent"]
     cmd = build_headless_cmd(meta, None)
     if agent == "agy":
         cmd = cmd + ["--print", prompt]
@@ -2780,37 +3013,54 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
         cmd = cmd + [prompt]
         stdin_arg = subprocess.DEVNULL
     else:
-        stdin_arg = subprocess.PIPE
-    started = time.time()
+        stdin_arg = None
+    started = time.monotonic()
     env_cap = agent_env(meta)
-    proc = subprocess.Popen(cmd, cwd=cwd, stdin=stdin_arg, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                            errors="replace", env=env_cap)
-    if stdin_arg is subprocess.PIPE:
+    text, session, error, code = "", None, None, 127
+    events, errors = log_dir / "events.jsonl", log_dir / "stderr.log"
+    prompt_file = log_dir / "prompt.md"
+    prompt_file.write_text(prompt + "\n", "utf-8")
+    with prompt_file.open("r", encoding="utf-8") as source, events.open("w", encoding="utf-8") as out, errors.open("w", encoding="utf-8") as err:
+        proc = None
         try:
-            proc.stdin.write(prompt if prompt.endswith("\n") else prompt + "\n")
-            proc.stdin.close()
-        except Exception:
-            pass
+            proc = subprocess.Popen(cmd, cwd=cwd, stdin=source if stdin_arg is None else stdin_arg,
+                                    stdout=out, stderr=err, text=True, encoding="utf-8",
+                                    errors="replace", env=env_cap, start_new_session=os.name != "nt")
+            deadline = time.monotonic() + max(0.01, timeout)
+            while proc.poll() is None:
+                if time.monotonic() >= deadline:
+                    error = "timeout"
+                    stop_worker({"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None}, proc)
+                    break
+                time.sleep(0.05)
+            code = proc.wait()
+        except OSError as exc:
+            error = str(exc)
+        finally:
+            if proc is not None:
+                stop_worker({"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None}, proc)
+                proc.wait()
 
-    text = ""
-    session = None
-    error = None
-    deadline = time.time() + timeout
+    def lines():
+        with events.open(encoding="utf-8", errors="replace") as stream:
+            continuation = False
+            while True:
+                line = stream.readline(2 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                if continuation or len(line) > 2 * 1024 * 1024:
+                    continuation = not line.endswith("\n")
+                    continue
+                yield line
 
-    for line in proc.stdout:
-        if time.time() > deadline:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except Exception:
-                pass
-            error = "timeout"
-            break
+    for line in lines():
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
         except Exception:
             continue
         t = obj.get("type")
@@ -2857,18 +3107,12 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
                 if r.get("kind") == "error":
                     error = (r.get("error") or {}).get("message") or "dsh error"
 
-    try:
-        code = proc.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        code = proc.wait()
-    stderr = ""
-    try:
-        stderr = (proc.stderr.read() or "")[-3000:]
-    except Exception:
-        pass
+    with errors.open("rb") as stream:
+        stream.seek(max(0, errors.stat().st_size - 3000))
+        stderr = stream.read().decode("utf-8", errors="replace")
+    error = error or (f"process exited {code}" if code else None) or ("empty response" if not text.strip() else None)
     return {"text": text, "session": session, "error": error, "code": code,
-            "stderr": stderr, "secs": int(time.time() - started)}
+            "stderr": stderr, "secs": int(time.monotonic() - started), "logs": str(log_dir)}
 
 
 def _spawn_bg(h: Path, argv: list[str], log_path: Path) -> int:
@@ -2890,6 +3134,9 @@ def cmd_review(a) -> int:
     d = job_dir(h, a.job)
     if getattr(a, "bg", False):
         argv = ["review", a.job, "--agent", a.agent or "dsh"]
+        for field in ("model", "effort", "provider", "patch"):
+            if getattr(a, field, None):
+                argv += ["--" + field, getattr(a, field)]
         if a.prompt:
             argv += ["--prompt", a.prompt]
         pid = _spawn_bg(h, argv, d / "review.log")
@@ -2898,6 +3145,10 @@ def cmd_review(a) -> int:
                          ensure_ascii=False))
         return 0
     m = load_meta(d)
+    if m.get("state") in ("queued", "running") or job_alive(m.get("verification_pid")):
+        die("review requires a settled worker and completed gate")
+    reviewed_round = len(m.get("rounds") or [])
+    reviewed_workspace = workspace_evidence(m["cwd"], h, m.get("expect") or [])
     agent = a.agent or "dsh"
     goal = (m.get("task") or "")[:1800]
     gate = m.get("verify_cmd") or "（未定义）"
@@ -2917,21 +3168,34 @@ def cmd_review(a) -> int:
             "   注意：若目录不是 git 仓库，就直接审查目录内文件与目标是否匹配，不要仅因为没有 .git 就判 FAIL。\n"
             "输出 Markdown，不超过 120 行。"
         )
-    res = run_agent_capture(agent, m["cwd"], prompt, model=a.model, sandbox="read-only")
+    res = run_agent_capture(agent, m["cwd"], prompt, model=a.model, effort=a.effort,
+                            provider=getattr(a, "provider", None) or (m.get("provider") if agent == "dsh" else None),
+                            patch=getattr(a, "patch", None), h=h,
+                            log_dir=d / ("review-" + uuid.uuid4().hex[:8]), sandbox="read-only")
     text = res["text"] or ""
     fail = re.search(r"VERDICT:\s*FAIL", text, re.I) is not None
     pass_ = re.search(r"VERDICT:\s*PASS", text, re.I) is not None
-    verdict = "fail" if fail else ("pass" if pass_ else ("unknown" if not res["error"] else "error"))
+    verdict = "error" if res["error"] or res["code"] else "fail" if fail else "pass" if pass_ else "unknown"
+    if workspace_evidence(m["cwd"], h, m.get("expect") or []) != reviewed_workspace:
+        verdict = "error"
+        res["error"] = "workspace changed during review; rerun review"
     body = (f"# Review by {agent} · {m['job']}\n\n"
             f"- 生成: {now()}\n- 耗时: {res['secs']}s\n- 会话: {res['session']}\n"
             f"- 结论: **{verdict.upper()}**\n- exit: {res['code']}"
             + (f"\n- 错误: {res['error']}" if res["error"] else "")
             + f"\n\n---\n\n{text}\n")
-    (d / "review.md").write_text(body, "utf-8")
-    m["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
-                    "session": res["session"], "secs": res["secs"]}
-    save_meta(d, m)
-    registry(h, "review", m, agent=agent, verdict=verdict)
+    with file_lock(d / "job.lock"):
+        current = load_meta(d)
+        if len(current.get("rounds") or []) != reviewed_round or current.get("state") in ("queued", "running"):
+            write_atomic(Path(res["logs"]) / "review.md", body)
+            registry(h, "review_discarded", m, agent=agent, verdict="stale")
+            die("worker round changed during review; old review was retained in its capture log", 1)
+        write_atomic(d / "review.md", body)
+        current["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
+                              "session": res["session"], "secs": res["secs"],
+                              "round": reviewed_round, "workspace": reviewed_workspace, "logs": res["logs"]}
+        save_meta(d, current)
+        registry(h, "review", current, agent=agent, verdict=verdict)
     print(json.dumps({"job": m["job"], "agent": agent, "verdict": verdict,
                       "file": str(d / "review.md"), "secs": res["secs"],
                       "session": res["session"], "error": res["error"]}, ensure_ascii=False))
@@ -2945,7 +3209,11 @@ def cmd_plan(a) -> int:
         plans = h / "plans"
         plans.mkdir(exist_ok=True)
         out = Path(a.out).expanduser() if a.out else plans / f"{time.strftime('%Y%m%d-%H%M%S')}-plan.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
         argv = ["plan", a.goal, "--agent", a.agent or "dsh", "--out", str(out)]
+        for field in ("model", "effort", "provider", "patch", "prompt"):
+            if getattr(a, field, None):
+                argv += ["--" + field, getattr(a, field)]
         if a.cwd:
             argv += ["--cwd", a.cwd]
         pid = _spawn_bg(h, argv, Path(str(out) + ".log"))
@@ -2966,10 +3234,13 @@ def cmd_plan(a) -> int:
         "6) 明确假设、风险与不做什么。\n"
         "不要写代码，不要修改仓库。"
     )
-    res = run_agent_capture(agent, cwd, prompt, model=a.model, sandbox="read-only")
+    res = run_agent_capture(agent, cwd, prompt, model=a.model, effort=a.effort,
+                            provider=getattr(a, "provider", None), patch=getattr(a, "patch", None),
+                            h=h, sandbox="read-only")
     plans = h / "plans"
     plans.mkdir(exist_ok=True)
     out = Path(a.out).expanduser() if a.out else plans / f"{time.strftime('%Y%m%d-%H%M%S')}-plan.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
     body = (f"# Plan · {now()}\n\n- engine: {agent}\n- cwd: {cwd}\n"
             f"- 耗时: {res['secs']}s\n- 会话: {res['session']}\n"
             + (f"- 错误: {res['error']}\n" if res["error"] else "")
@@ -2978,7 +3249,7 @@ def cmd_plan(a) -> int:
     print(json.dumps({"plan": str(out), "engine": agent, "secs": res["secs"],
                       "session": res["session"], "chars": len(res["text"]),
                       "error": res["error"]}, ensure_ascii=False))
-    return 0
+    return 1 if res["error"] or res["code"] else 0
 
 
 
@@ -3318,6 +3589,10 @@ def cmd_prune(a) -> int:
             if meta.get("state") == "canceled" or old_enough:
                 gone.append(meta.get("job") or d.name)
                 if not a.dry_run:
+                    if (meta.get("isolation") or {}).get("mode") == "git":
+                        workspace = d / "workspace"
+                        if workspace.exists():
+                            git_value(Path(meta["origin_cwd"]), ["worktree", "remove", "--force", str(workspace)])
                     shutil.rmtree(d)
     print(json.dumps({"pruned": gone, "dry_run": bool(a.dry_run)}, ensure_ascii=False))
     return 0
@@ -3550,6 +3825,8 @@ def main(argv: list[str]) -> int:
         return number
 
     def work_options(sp):
+        sp.add_argument("--isolate", choices=["copy", "git"], default=None, help="在文件副本或 detached Git worktree 中执行，保留实际开工内容")
+        sp.add_argument("--share-dependency", action="append", default=None, help="隔离工作区显式链接依赖目录，可重复；共享目录可写，不构成沙箱")
         sp.add_argument("--baseline", action="store_true", help="开工前运行同一 gate，比较既有与新增失败")
         sp.add_argument("--allow-preexisting", action="store_true", help="允许仅包含可识别既有失败的 gate 通过（须 --baseline）")
         sp.add_argument("--snapshot", action="store_true", help="保存开工文件快照，用于 diff / restore")
@@ -3655,6 +3932,16 @@ def main(argv: list[str]) -> int:
     sp = add("diff", cmd_diff, "对照开工快照列出新增、修改、删除及范围外文件")
     sp.add_argument("job")
 
+    sp = add("apply", cmd_apply, "预览隔离任务交付；--apply 备份后应用回原目录，拒绝覆盖后续编辑")
+    sp.add_argument("job")
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--verify-origin", action="store_true", help="实际应用后，在原目录再次执行 gate")
+
+    sp = add("unapply", cmd_unapply, "预览撤销或恢复中断的隔离交付应用；拒绝覆盖后续编辑")
+    sp.add_argument("job")
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--ack-uncertain", action="store_true", help="检查备份后，明确认可恢复中断的应用/撤销操作")
+
     sp = add("restore", cmd_restore, "预览恢复开工快照；--apply 先备份再恢复，拒绝覆盖交付后的改动")
     sp.add_argument("job")
     sp.add_argument("--apply", action="store_true")
@@ -3713,6 +4000,8 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default="dsh")
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None)
+    sp.add_argument("--provider", choices=list(PROVIDERS), default=None)
+    sp.add_argument("--patch", default=None)
     sp.add_argument("--prompt", default=None, help="覆盖默认审查提示")
     sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐：审查常要 1-3 分钟）")
 
@@ -3722,6 +4011,8 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default=None)
     sp.add_argument("--model", default=None)
     sp.add_argument("--effort", default=None)
+    sp.add_argument("--provider", choices=list(PROVIDERS), default=None)
+    sp.add_argument("--patch", default=None)
     sp.add_argument("--prompt", default=None)
     sp.add_argument("--out", default=None)
     sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐）")

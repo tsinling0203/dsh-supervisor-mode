@@ -119,6 +119,31 @@ Scope violations also block success when no gate is configured.
 Exclusive mode coordinates only participating jobs with the same state root, not editors or other processes.
 Confirmation is optional, checks fresh passing evidence and no failed/error review, and does not authenticate a human operator.
 
+### Isolated workspaces and delivery integration
+
+```bash
+sw run "fix date conversion" --cwd ~/code/proj --isolate git \
+  --verify "python3 -m unittest discover -s tests" --provider qwen
+sw apply <job>                          # preview
+sw apply <job> --apply --verify-origin   # back up, copy delivery, rerun gate
+sw unapply <job>                        # preview undo
+sw unapply <job> --apply
+```
+
+Copy mode works with Git and plain directories. Git mode requires a repository root with HEAD, creates a detached worktree and overlays actual starting files, including dirty content and deletions.
+Setup leaves the origin working tree/index intact. The isolated index is not a copy of the origin index; native Git object/config sharing still applies. Neither mode is a sandbox.
+Ignored files, dependencies and caches are excluded. Repeat `--share-dependency node_modules` to explicitly link dependencies; shared content is writable and not isolated.
+Workers, baseline tests, gates and continuation use the isolated `cwd`; `origin_cwd` records the original. Isolation implies bounded snapshots.
+Restore operates on the isolated workspace; apply/unapply operate on the origin.
+
+Apply requires fresh passing evidence and no failed/error review. Origin file changes or a changed Git HEAD/branch prevent integration.
+Delivery files are staged and hashed, originals backed up under `integration-backup-*`, and intent written to `integration.json` before mutation.
+`--verify-origin` reruns the saved gate in the origin. Its side effects are explicit; undo covers only recorded delivery files, not all project changes or Git history.
+Replaying an applied delivery performs no additional writes. Further delivery after application requires a new job.
+Undo checks current file contents and backup integrity. Multi-file application/undo is not transactional.
+Interrupted operations stay applying/reverting without automatic retry. After inspecting the backup, `unapply --apply --ack-uncertain` explicitly recovers the interrupted operation; unrelated changes still conflict.
+Prune unregisters eligible Git worktrees before removing their records. Pin valuable deliveries until integration and Git archival are complete.
+
 ### Requests, notifications and retention
 
 Run/dispatch/continue accept request IDs of 1–128 characters. Retry with the same arguments and cwd.

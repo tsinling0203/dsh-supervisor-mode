@@ -138,6 +138,33 @@ sw confirm <job> --note "已检查结果与差异"
 `--exclusive` 仅协调同一状态根目录下也使用该选项的任务；不是操作系统沙箱，不能防止编辑器和其他程序写入。
 `confirm` 是可选的显式收尾记录，要求新鲜的通过凭据和没有失败/错误审查。它不替代请求者判断，也不认证操作者身份。
 
+### 隔离执行与交付集成
+
+```bash
+sw run "修复日期转换" --cwd ~/code/proj --isolate git \
+  --verify "python3 -m unittest discover -s tests" --provider qwen
+sw apply <job>                         # 预览交付变更及冲突
+sw apply <job> --apply --verify-origin  # 先备份，再写回原目录并复跑 gate
+sw unapply <job>                       # 预览撤销这次集成
+sw unapply <job> --apply               # 恢复原目录开工内容，拒绝覆盖后续编辑
+```
+
+`--isolate copy` 支持普通目录与 Git 目录，复制实际开工文件；`--isolate git` 要求 cwd 为有 HEAD 的 Git 根目录，创建 detached worktree，再带入未提交文件和实际删除状态。
+原目录的工作区和暂存区不被初始化操作改写；隔离副本不复刻原暂存区。共享 Git 对象库和配置仍受原生 Git 语义约束，隔离不构成沙箱。
+默认不复制忽略文件、依赖和缓存。必要时用重复 `--share-dependency node_modules` 显式链接依赖目录；共享内容可写，不能宣称它与原目录隔离。
+
+worker、基线、gate 和续跑使用 `status.cwd` 指向的隔离目录，`origin_cwd` 是原目录。隔离隐含文件快照，沿用快照容量上限。
+`restore` 只恢复隔离目录；`apply` / `unapply` 操作原目录。原目录包含 h 或普通目录均支持原有忽略规则。
+交付通过验收且审查没有 fail/error 后才能集成；代码在验收后变化、原目录相关文件有后续改动，或 Git HEAD / 分支变化时均拒绝集成。
+应用前把交付文件暂存并校验指纹，保存 `integration-backup-*`，先写 `integration.json` 意图再改文件。
+`--verify-origin` 在原目录执行已保存的 gate，保留真实日志与退出码。gate 的副作用属于该次显式调用；撤销仅覆盖记录中的交付文件，不是整个项目的事务回滚。
+
+重复应用同一交付不会再次写入；已应用后又续跑产生新交付时，需要新 job 才能再次集成。
+`unapply` 可撤销已应用的交付，检查原目录当前内容和备份完整性，不回退 Git 提交历史。
+多文件应用与撤销不具备整体原子性；中断会保留 applying / reverting 状态，不自动重试。
+检查备份和当前文件后，可用 `sw unapply <job> --apply --ack-uncertain` 显式恢复该次中断；检测到其他内容变化仍拒绝覆盖。
+prune 删除合格的 Git 隔离任务时会注销对应 worktree；有价值的任务应先 pin 或完成集成和 Git 归档。
+
 ### 请求、通知与生命周期
 
 `run` / `dispatch` / `continue` 支持 `--request-id`（1–128 字符）。重试必须保留原参数和 cwd。

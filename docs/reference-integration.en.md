@@ -15,6 +15,7 @@ The Python 3.9 CLI uses independent implementations with the standard library. S
 | Existing failures | Fail by default; `--allow-preexisting` explicitly permits identified existing failures while keeping the actual exit code; unknown formats, timeout and changed commands stay failed |
 | Test command constraints | Optional `--strict-tests` rejects shell composition and common selection/ignore flags; no guessed runner coverage |
 | Git and plain directory snapshots | `--snapshot` captures actual starting files, including dirty content; respects Git ignore and dependency/cache exclusions, bounded to 100 MB / 10000 files by default |
+| Isolated workspaces and controlled integration | `--isolate copy/git` preserves dirty files; detached worktree setup leaves the origin index intact; apply stages verified delivery and backs up originals, unapply supports undo and explicit interrupted-operation recovery |
 | Change and scope audit | `diff` lists additions/modifications/deletions; `--scope` prevents passing after out-of-scope changes; ignored files are excluded |
 | Restore | Preview by default, explicit `--apply`, backup first, only recorded changes; refuse later edits, no automatic Git reset |
 | Serial workspace access | Optional `--exclusive` across participating jobs with the same SW_HOME and cwd, including baseline and automatic gates; no coordination with editors or other state roots |
@@ -29,8 +30,8 @@ The Python 3.9 CLI uses independent implementations with the standard library. S
 | Native session continuation | Existing CLI session/thread support retained; no claimed live process takeover or ACP support |
 | Process handling | Independent worker/gate process groups, TERM then KILL, PID identity checks and legacy PID compatibility; Windows not tested |
 
-Deliberately deferred: Markdown priority/dependency pools and DAG scheduling (a separate `supervised-workers` protocol already exists), automatic worktree/merge/commit attribution policies, MCP/IPC and RPC/ACP runtime adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a separate paginated web application.
-These require separate public contracts or host integration. This release does **not** claim to include every feature of both upstream projects.
+Still in the broader integration goal: priority/dependency pools and DAG scheduling, automatic merge/commit attribution policies, MCP/IPC and RPC/ACP adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a paginated workbench.
+These require further implementation or host verification. The [acceptance ledger](integration-plan.md) keeps the full objective open; this milestone does **not** claim all upstream advantages are complete.
 
 Offline tests use the real CLI with temporary directories and a local fake dsh. The first native DSH file task on 2026-12-01 hit the OpenCode Go monthly quota (HTTP 429), correctly recording execution error and failed verification.
 
@@ -42,3 +43,5 @@ At the user's direction, the native check was repeated on **ali token plan DSF**
 - Restore preview listed both added files. Applying restoration backed them up, removed them and invalidated prior verification evidence.
 
 Further DSH checks in this chat use the ali/qwen route. This validates the current CLI file-task chain, not other engines, Windows or deferred functionality.
+
+A subsequent native check configured qwen as the default without a per-run provider override. DSF read actual dirty starting content in a detached worktree, produced delivery without touching the origin, and passed preview, backup/application, origin gate and undo. Background plan/review used the same default route successfully. Offline checks also cover silent timeout, noisy stderr, false PASS after nonzero exit, workspace changes during review, competing integrations and explicit recovery after an injected post-unlink disk failure.

@@ -45,6 +45,18 @@ if task in ("counter", "slow-counter"):
 if task in ("slow", "slow-counter"):
     Path("slow.ready").write_text("ready")
     time.sleep(1.5)
+if task == "capture-noisy":
+    sys.stderr.write("x" * 200000)
+    sys.stderr.flush()
+if task == "capture-failed-pass":
+    print(json.dumps({"type":"final","text":"VERDICT: PASS"}), flush=True)
+    sys.exit(1)
+if task == "capture-mutating-pass":
+    Path("review-mutated.txt").write_text("changed")
+    print(json.dumps({"type":"final","text":"VERDICT: PASS"}), flush=True)
+    sys.exit(0)
+if task == "capture-silent":
+    time.sleep(120)
 if task == "weaken-config":
     Path("pytest.ini").write_text("[pytest]\naddopts = --ignore=tests/critical\n")
 if task == "long":
@@ -663,6 +675,182 @@ class Reliability(unittest.TestCase):
             self.assertEqual(processes[1].wait(timeout=5), 1)
             self.assertEqual(processes[0].wait(timeout=5), 0)
             self.assertFalse((self.cwd / "runs.txt").exists())
+        finally:
+            for p in processes:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+    def test_configured_provider_beats_auto_tier_and_explicit_engine_wins(self):
+        (self.h / "worker-lean.yml").write_text("old opencode overlay")
+        sw.update_config(self.h, "worker.provider", "qwen")
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            sw.main(["run", "ok", "--cwd", str(self.cwd), "--job", "provider-test", "--quiet"])
+        meta = sw.load_meta(self.h / "jobs" / "provider-test")
+        self.assertEqual(meta["provider"], "qwen")
+        self.assertIn("qwen-token-plan-cn", Path(meta["patch"]).read_text())
+        settings = sw.execution_settings(self.h, self.base, types.SimpleNamespace(agent="codex"))
+        self.assertEqual(settings["agent"], "codex")
+        self.assertIsNone(settings["provider"])
+        sw.update_config(self.h, "worker.patch", str(self.h / "worker-lean.yml"))
+        settings = sw.execution_settings(self.h, self.base, types.SimpleNamespace(agent="dsh", provider="qwen"))
+        self.assertIn("qwen-token-plan-cn", Path(settings["patch"]).read_text())
+
+    def test_plan_review_background_forward_all_overrides(self):
+        self.job()
+        with patch.dict(os.environ, self.env), patch.object(sw, "_spawn_bg", return_value=123) as spawn, contextlib.redirect_stdout(io.StringIO()):
+            for command in ("plan", "review"):
+                sw.main([command, "test-job", "--bg", "--model", "custom-model", "--effort", "high", "--provider", "qwen"])
+                argv = spawn.call_args.args[1]
+                for flag, value in (("--model", "custom-model"), ("--effort", "high"), ("--provider", "qwen")):
+                    self.assertEqual(argv[argv.index(flag) + 1], value)
+
+    def test_invalid_settings_do_not_leave_a_broken_job(self):
+        sw.update_config(self.h, "worker.provider", "unknown-route")
+        self.cli("run", "ok", "--job", "bad", code=2)
+        self.assertFalse((self.h / "jobs" / "bad").exists())
+
+    def test_capture_handles_noisy_stderr_and_silent_timeout(self):
+        with patch.dict(os.environ, self.env):
+            result = sw.run_agent_capture("dsh", str(self.cwd), "capture-noisy", h=self.h)
+            self.assertEqual(result["code"], 0)
+            self.assertEqual(result["text"], "DONE")
+            self.assertEqual(len(result["stderr"]), 3000)
+            start = time.monotonic()
+            result = sw.run_agent_capture("dsh", str(self.cwd), "capture-silent", h=self.h, timeout=0.2)
+            self.assertEqual(result["error"], "timeout")
+            self.assertLess(time.monotonic() - start, 5)
+
+    def test_review_does_not_trust_pass_text_after_nonzero_exit(self):
+        self.job()
+        self.cli("review", "test-job", "--prompt", "capture-failed-pass", code=1)
+        meta = sw.load_meta(self.h / "jobs" / "test-job")
+        self.assertEqual(meta["review"]["verdict"], "error")
+        self.cli("plan", "goal", "--prompt", "capture-failed-pass", code=1)
+
+    def test_review_rejects_workspace_changed_during_capture(self):
+        self.job()
+        self.cli("review", "test-job", "--prompt", "capture-mutating-pass", code=1)
+        meta = sw.load_meta(self.h / "jobs" / "test-job")
+        self.assertEqual(meta["review"]["verdict"], "error")
+        self.assertIn("workspace changed", (self.h / "jobs/test-job/review.md").read_text())
+
+    def test_late_review_cannot_replace_new_round_review_file(self):
+        d, meta = self.job()
+        logs = self.h / "captures" / "old-review"
+        logs.mkdir(parents=True)
+
+        def next_round(*args, **kwargs):
+            current = sw.load_meta(d)
+            current["rounds"].append({"n": 2})
+            current["state"] = "queued"
+            sw.save_meta(d, current)
+            return {"text": "VERDICT: PASS", "code": 0, "error": None,
+                    "session": None, "secs": 0, "logs": str(logs)}
+
+        with patch.dict(os.environ, self.env), patch.object(sw, "run_agent_capture", side_effect=next_round), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            sw.main(["review", d.name])
+        self.assertFalse((d / "review.md").exists())
+        self.assertTrue((logs / "review.md").exists())
+        self.assertIsNone(sw.load_meta(d).get("review"))
+
+    def test_copy_isolation_and_apply_do_not_overwrite_later_edits(self):
+        (self.cwd / "code.py").write_text("dirty starting code")
+        (self.cwd / "old.txt").write_text("original")
+        d = self.start("edit", "--isolate", "copy", "--verify", "true")
+        meta = sw.load_meta(d)
+        self.assertEqual((self.cwd / "code.py").read_text(), "dirty starting code")
+        self.assertTrue((self.cwd / "old.txt").exists())
+        self.assertFalse((self.cwd / "new.txt").exists())
+        self.assertEqual(Path(meta["cwd"]), d / "workspace")
+        self.cli("apply", d.name)
+        (self.cwd / "code.py").write_text("later user edit")
+        self.cli("apply", d.name, "--apply", code=1)
+        self.assertEqual((self.cwd / "code.py").read_text(), "later user edit")
+        (self.cwd / "code.py").write_text("dirty starting code")
+        result = json.loads(self.cli("apply", d.name, "--apply", "--verify-origin").stdout)
+        self.assertEqual(result["state"], "verified")
+        self.assertTrue(Path(result["backup"]).is_dir())
+        self.assertEqual((self.cwd / "code.py").read_text(), "value = 2\n")
+        self.assertFalse((self.cwd / "old.txt").exists())
+        self.assertTrue((self.cwd / "new.txt").exists())
+        self.assertTrue(json.loads(self.cli("apply", d.name, "--apply").stdout)["replayed"])
+
+    def test_isolation_rejects_stale_delivery_and_uncertain_apply(self):
+        d = self.start("edit", "--isolate", "copy", "--verify", "true")
+        (d / "workspace" / "code.py").write_text("changed after gate")
+        self.cli("apply", d.name, "--apply", code=2)
+        self.cli("verify", d.name)
+        (d / "integration.json").write_text('{"state":"applying"}')
+        self.cli("apply", d.name, "--apply", code=2)
+        self.assertFalse((self.cwd / "code.py").exists())
+
+    def test_git_isolation_keeps_dirty_origin_and_cleans_up_worktree(self):
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
+        (self.cwd / "code.py").write_text("committed")
+        (self.cwd / "deleted.py").write_text("committed then deleted")
+        subprocess.run(["git", "add", "."], cwd=str(self.cwd), check=True)
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Offline Test",
+                        "-c", "user.email=offline@example.invalid", "commit", "-qm", "baseline"], cwd=str(self.cwd), check=True)
+        (self.cwd / "deleted.py").unlink()
+        (self.cwd / "code.py").write_text("dirty")
+        d = self.start("edit", "--isolate", "git", "--verify", "true")
+        self.assertEqual((self.cwd / "code.py").read_text(), "dirty")
+        self.assertFalse((d / "workspace" / "deleted.py").exists())
+        self.cli("apply", d.name, "--apply", "--verify-origin")
+        self.assertEqual((self.cwd / "code.py").read_text(), "value = 2\n")
+        self.cli("inbox", "--ack")
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+        trees = sw.git_value(self.cwd, ["worktree", "list", "--porcelain"])
+        self.assertNotIn(str(d / "workspace"), trees)
+
+    def test_unapply_refuses_later_changes_then_restores_dirty_start(self):
+        (self.cwd / "code.py").write_text("dirty start")
+        d = self.start("edit", "--isolate", "copy", "--verify", "true")
+        self.cli("apply", d.name, "--apply")
+        (self.cwd / "code.py").write_text("later edit")
+        self.cli("unapply", d.name, "--apply", code=1)
+        (self.cwd / "code.py").write_text("value = 2\n")
+        self.cli("unapply", d.name)
+        self.assertTrue((self.cwd / "new.txt").exists())
+        self.cli("unapply", d.name, "--apply")
+        self.assertEqual((self.cwd / "code.py").read_text(), "dirty start")
+        self.assertFalse((self.cwd / "new.txt").exists())
+        self.assertTrue(json.loads(self.cli("unapply", d.name, "--apply").stdout)["replayed"])
+        self.cli("apply", d.name, "--apply", code=2)
+
+    def test_interrupted_apply_can_recover_from_backup_after_explicit_ack(self):
+        (self.cwd / "code.py").write_text("dirty start")
+        d = self.start("edit", "--isolate", "copy", "--verify", "true")
+        args = types.SimpleNamespace(home=str(self.h), job=d.name, apply=True, verify_origin=False)
+        original = sw.copy_snapshot_file
+
+        def fail_on_origin(source, target):
+            if target == self.cwd / "code.py":
+                raise OSError("injected disk failure after unlink")
+            original(source, target)
+
+        with patch.object(sw, "copy_snapshot_file", side_effect=fail_on_origin), self.assertRaises(OSError):
+            sw.cmd_apply(args)
+        self.assertEqual(sw.load_json(d / "integration.json")["state"], "applying")
+        self.assertFalse((self.cwd / "code.py").exists())
+        self.cli("apply", d.name, "--apply", code=2)
+        self.cli("unapply", d.name, "--apply", code=2)
+        self.cli("unapply", d.name, "--apply", "--ack-uncertain")
+        self.assertEqual((self.cwd / "code.py").read_text(), "dirty start")
+
+    def test_concurrent_isolated_deliveries_cannot_overwrite_each_other(self):
+        (self.cwd / "code.py").write_text("start")
+        for name in ("one", "two"):
+            self.start("edit", "--isolate", "copy", "--verify", "true", job=name)
+        processes = [subprocess.Popen([sys.executable, str(CLI), "apply", name, "--apply"],
+                                     cwd=str(self.cwd), env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for name in ("one", "two")]
+        try:
+            self.assertEqual(sorted(p.wait(timeout=10) for p in processes), [0, 1])
+            self.assertEqual((self.cwd / "code.py").read_text(), "value = 2\n")
         finally:
             for p in processes:
                 if p.poll() is None:

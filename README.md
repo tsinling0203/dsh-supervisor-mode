@@ -27,6 +27,7 @@
 *HTML 任务看板，使用演示数据。DSH 内也可通过对话标题栏的 Workers 按钮查看任务面板。*
 
 - **独立执行**。每个 worker 有独立进程与会话，按 `--cwd` 在指定目录工作，执行日志单独保存。
+- **可选工作区隔离**。`--isolate copy` 使用文件副本，`--isolate git` 使用带入开工脏文件的独立 worktree；交付通过验收后，用 `apply` 预览并显式集成，`unapply` 可从备份撤销。
 - **可复跑验收**。通过 `--verify` 指定验收命令，worker 结束后自动执行，结果写入 `verdict.json`。
 - **验收证据与测试保护**。`sw verify JOB_ID --check` 检查验收后的代码和产物是否变化；派发时加 `--protect-tests`，可审计测试删除、断言减少与跳过标记。详见[命令参考](docs/COMMANDS.md#验收与修复)。
 - **按差异续跑**。用 `sw continue` 追加修正要求，已有 worker 会话 ID 时沿用该会话。

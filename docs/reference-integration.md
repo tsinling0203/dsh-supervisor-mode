@@ -7,7 +7,7 @@
 - [dsh-task-suite](https://github.com/qiqll/dsh-task-suite/tree/15f3e1af1f49db94a3fa22ed971b1bbd74d81ed5)：重点阅读 `lib/verify.js`、`filesnapshot.js`、`accept.js`、任务池与循环接口。
 - [harness-supervisor](https://github.com/Chenpi-Sakura/harness-supervisor/tree/b67ab392e5e8a08f46d4d727a2aaa2708772d5e7)：重点阅读生命周期、事件、请求幂等、通知、结构化结果和维护接口。
 
-本项目按 Python 3.9 / 标准库约束重新实现适合单个 worker 生命周期的部分。来源和 MIT 许可见 [NOTICE](../NOTICE.md)。
+本项目按 Python 3.9 / 标准库约束持续融合这些能力。总体目标与逐项验收状态见[融合验收账本](integration-plan.md)，尚未全部完成。来源和 MIT 许可见 [NOTICE](../NOTICE.md)。
 
 | 来源能力 | 集成情况 | 本项目入口与边界 |
 |---|---|---|
@@ -17,6 +17,7 @@
 | 既有失败与新增失败分开 | 已集成 | 默认任何非零 gate 仍失败；只有显式 `--allow-preexisting` 才认可已识别的既有失败，保留真实退出码；未知格式、超时、命令改变不放行 |
 | 测试命令范围约束 | 部分采用 | `--strict-tests` 拒绝 shell 组合和常见缩小范围参数；不推测不同 runner 的路径覆盖率 |
 | Git / 普通目录文件快照 | 已集成 | `--snapshot` 保存开工时的实际文件，包括未提交内容；Git 遵循 ignore，无 Git 也可运行；默认上限 100 MB / 10000 文件 |
+| 隔离工作区与可控集成 | 已集成 | `--isolate copy/git` 带入实际脏文件，detached worktree 不改变原目录暂存区；`apply` 暂存校验并备份，`unapply` 撤销及显式恢复中断，拒绝覆盖后续编辑 |
 | 文件变更与范围审计 | 已集成 | `diff` 显示新增、修改、删除；`--scope` 的范围外变化阻止通过，忽略文件与依赖缓存不在审计范围 |
 | 回滚 | 已集成显式恢复 | `restore` 默认预览，`--apply` 先备份；只恢复记录交付时发生变化的文件，拒绝覆盖之后的编辑，不自动 reset Git |
 | 同工作目录单任务执行 | 已集成为可选机制 | 所有相关任务加 `--exclusive`；相同 SW_HOME 与 cwd 的 worker、开工基线、自动 gate 串行；不协调外部编辑器和其他 SW_HOME |
@@ -31,12 +32,12 @@
 | 原生会话续跑 | 已有 | 继续沿用各 CLI 支持的 session/thread；不伪造进程接管或 ACP 支持 |
 | 取消、超时、PID 身份检查 | 已集成并扩展 | worker 和 gate 的独立进程组；TERM 后 KILL；旧任务兼容 PID 终止；Windows 尚未实测 |
 
-以下能力保留为独立扩展，当前没有移植；不能称为已经吸收了两个项目的全部功能。
+以下能力仍在总体融合目标内继续研究和实施，当前不能称为已经吸收了两个项目的全部功能。
 
 | 能力 | 当前决定与原因 |
 |---|---|
-| Markdown 优先级任务池、依赖调度、P0 抢占、DAG 集成门 | 保持现有单 job CLI；多任务编排已有独立 `supervised-workers` 协议，避免引入另一套任务状态机 |
-| 为每个任务自动建立工作树、自动合并与提交归属规则 | 不强制修改用户 Git 组织；当前使用实际开工文件快照与可选串行，独立 cwd 仍可由调用者提供 |
+| Markdown 优先级任务池、依赖调度、P0 抢占、DAG 集成门 | 下一阶段 R3：持久化任务契约与调度，复用已有 job/验收，保持可恢复与不确定性语义 |
+| 自动合并与提交归属规则 | 已增加可选 worktree 和文件级显式集成；自动 Git merge、提交归属策略和任务依赖集成仍需继续验证 |
 | MCP / IPC daemon、RPC / ACP、运行中 steer、权限问答 | 需要新的运行时适配与宿主联调；当前 stdout JSON CLI 不能宣称具备这些交互能力 |
 | 外部 thread 唤醒与跨宿主通知路由 | 沿用 DSH 后台 job 与本地 inbox；不引入未经实测的主会话唤醒路径 |
 | 结构化多轮实验结果、外部长作业附件、Token 来源度量 | 属于新的业务数据契约；当前保存真实执行结果、gate 与文件证据，保留后续扩展空间 |
@@ -52,3 +53,5 @@
 - 快照恢复预览正确列出两个新增文件，实际恢复先创建备份再删除这两个文件，并使旧验收凭据失效。
 
 后续本会话的 DSH 验证沿用该 ali / qwen 线路。以上覆盖当前 CLI 的真实文件任务链路，不代表其他引擎、Windows 或暂缓功能也已获得真实验证。
+
+继续融合后的真实验证：默认配置为 qwen（不传单次 provider），DSF 在 detached worktree 中读取真实开工脏文件并创建交付，原目录保持原样；应用预览、备份写回、原目录 gate 和撤销恢复均通过。规划 / 审查后台调用在同一默认线路通过，模型参数与日志保留。离线另覆盖静默超时、大量 stderr、非零退出伪 PASS、审查中变更、并发集成互斥，以及 unlink 后模拟磁盘失败的显式恢复。

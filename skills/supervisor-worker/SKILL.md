@@ -172,6 +172,15 @@ $SW_HOME (默认 ~/.dsh/workers)
 
 ## 可选的基线、范围与可靠请求
 
+需要并行修改同一项目时，可加 `--isolate git`（Git 根目录）或 `--isolate copy`（普通目录也可）。
+它们保留实际开工文件，worker 与 gate 在 `status.cwd` 的隔离目录执行；`origin_cwd` 记录原目录。
+验收后先用 `sw apply <job>` 看差异和冲突，请求者授权集成时用 `--apply --verify-origin`。
+原目录后续改动会阻止覆盖，原内容先备份。需要撤销时 `sw unapply <job>` 预览，明确要求后再用 `--apply`。
+中断的集成保持不确定，先检查备份，再决定是否 `--ack-uncertain`；不要自动覆盖或新建替代请求。
+依赖缓存默认不复制，只有显式 `--share-dependency` 才共享，而且共享目录可写；不把这些机制称为沙箱。
+
+`plan` / `review` 也支持 `--provider` / `--patch`，后台参数保持一致；审查过程中代码或轮次变化时必须重新审查。
+
 对代码任务，可在正常 `sw run` 命令中加入以下参数，仍放进 DSH 后台 job：
 
 ```bash
