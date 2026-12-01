@@ -32,4 +32,13 @@ The Python 3.9 CLI uses independent implementations with the standard library. S
 Deliberately deferred: Markdown priority/dependency pools and DAG scheduling (a separate `supervised-workers` protocol already exists), automatic worktree/merge/commit attribution policies, MCP/IPC and RPC/ACP runtime adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a separate paginated web application.
 These require separate public contracts or host integration. This release does **not** claim to include every feature of both upstream projects.
 
-Offline tests use the real CLI with temporary directories and a local fake dsh. A separate native DSH file task on 2026-12-01 hit the OpenCode Go monthly quota (HTTP 429); it correctly recorded execution error and failed verification, and is not counted as a successful real model run.
+Offline tests use the real CLI with temporary directories and a local fake dsh. The first native DSH file task on 2026-12-01 hit the OpenCode Go monthly quota (HTTP 429), correctly recording execution error and failed verification.
+
+At the user's direction, the native check was repeated on **ali token plan DSF** with `--provider qwen --model deepseek-v4.1-flash --effort high` (underlying provider `qwen-token-plan-cn`). On macOS, the following passed:
+
+- Create `a.txt=ok` with starting baseline, snapshot and exclusive workspace access; automatic gate, fingerprint check and confirmation passed.
+- Continue the same native session, preserve `a.txt` and create `b.txt=second`; the second gate and fingerprint check passed.
+- Replaying the continuation request ID created no third round; lifecycle pagination and acknowledgement of both notices passed.
+- Restore preview listed both added files. Applying restoration backed them up, removed them and invalidated prior verification evidence.
+
+Further DSH checks in this chat use the ali/qwen route. This validates the current CLI file-task chain, not other engines, Windows or deferred functionality.
