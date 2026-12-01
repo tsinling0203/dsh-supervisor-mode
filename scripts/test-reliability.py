@@ -30,6 +30,7 @@ FAKE_DSH = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 task = sys.stdin.read().strip()
+task = task.split("\n\n[SW 验收契约]", 1)[0].split("\n\n上一轮验收反馈：", 1)[0].strip()
 print(json.dumps({"type": "session", "sessionId": "offline-session"}), flush=True)
 if task == "weaken":
     Path("test_value.py").write_text("def test_value():\n    pass\n")
@@ -57,6 +58,19 @@ if task == "capture-mutating-pass":
     sys.exit(0)
 if task == "capture-silent":
     time.sleep(120)
+if "严格的代码 reviewer" in task:
+    if Path("review.delay").exists():
+        Path("review.ready").write_text("ready")
+        time.sleep(120)
+    print(json.dumps({"type":"final","text":"VERDICT: PASS"}), flush=True)
+    sys.exit(0)
+if task == "queue-a":
+    Path("a.txt").write_text("A")
+if task == "queue-b":
+    assert Path("a.txt").read_text() == "A"
+    Path("b.txt").write_text("B")
+if task == "queue-fail":
+    sys.exit(1)
 if task == "weaken-config":
     Path("pytest.ini").write_text("[pytest]\naddopts = --ignore=tests/critical\n")
 if task == "long":
@@ -435,6 +449,15 @@ class Reliability(unittest.TestCase):
             sw.stop_worker({"pid": 12345, "process_started": "original"})
         kill.assert_not_called()
 
+
+    def test_group_probe_permission_race_does_not_hide_signal_failure(self):
+        with patch.object(sw.os, "killpg", side_effect=[None, PermissionError(1, "reaping"), ProcessLookupError()]) as group, \
+                patch.object(sw.time, "sleep"):
+            sw.stop_worker({"pid": 12345, "pgid": 12345})
+        self.assertEqual(group.call_args_list, [unittest.mock.call(12345, signal.SIGTERM),
+                                              unittest.mock.call(12345, 0), unittest.mock.call(12345, 0)])
+        with patch.object(sw.os, "killpg", side_effect=PermissionError(1, "denied")), self.assertRaises(PermissionError):
+            sw.stop_worker({"pid": 12345, "pgid": 12345})
 
     def start(self, task, *args, job="test-job", code=0):
         self.cli("run", task, "--job", job, "--agent", "dsh", "--quiet", *args, code=code)
@@ -856,6 +879,352 @@ class Reliability(unittest.TestCase):
                 if p.poll() is None:
                     p.kill()
                     p.wait()
+
+    def add_queue(self, job, task="ok", *args):
+        self.cli("queue", "add", task, "--job", job, "--verify", "true", "--cwd", str(self.cwd), "--agent", "dsh", *args)
+        return self.h / "jobs" / job
+
+    def queue_states(self):
+        return {task["job"]: task["state"] for task in json.loads(self.cli("queue", "status").stdout)["tasks"]}
+
+    def wait_queue_terminal(self, job):
+        self.wait_for(lambda: self.queue_states()[job] not in ("ready", "admitted", "running", "verifying", "reviewing", "settling", "waiting", "canceling"))
+
+    def import_queue(self, document, code=0):
+        path = self.base / "task-contract.json"
+        path.write_text(json.dumps(document))
+        return self.cli("queue", "import", "--file", str(path), code=code)
+
+    def test_queue_priority_dag_and_readable_contract_export(self):
+        self.import_queue({"id": "flow", "defaults": {"cwd": str(self.cwd), "verify": "true", "agent": "dsh"},
+                           "tasks": [{"id": "low", "task": "ok", "priority": "P3"},
+                                     {"id": "second", "task": "queue-b", "deps": ["first"]},
+                                     {"id": "first", "task": "queue-a", "priority": "P0"}]})
+        self.assertFalse((self.cwd / "a.txt").exists())
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], ["first"])
+        self.wait_queue_terminal("first")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], ["second"])
+        self.wait_queue_terminal("second")
+        self.assertEqual((self.cwd / "b.txt").read_text(), "B")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], ["low"])
+        self.wait_queue_terminal("low")
+        report = json.loads(self.cli("queue", "export").stdout)
+        self.assertIn("Dependencies: first", Path(report["file"]).read_text())
+
+    def test_queue_rejects_bad_dag_before_writing_jobs(self):
+        base = {"cwd": str(self.cwd), "verify": "true"}
+        for tasks in ([{"id": "a", "task": "ok", "deps": ["missing"]}],
+                      [{"id": "a", "task": "ok", "deps": ["b"]}, {"id": "b", "task": "ok", "deps": ["a"]}],
+                      [{"id": "a", "task": "ok"}, {"id": "a", "task": "other"}]):
+            self.import_queue({"id": "bad", "defaults": base, "tasks": tasks}, code=2)
+            self.assertEqual(list((self.h / "jobs").iterdir()), [])
+        self.import_queue({"id": "bad", "defaults": base,
+                           "tasks": [{"id": "a", "task": "ok"}, {"id": "b", "task": "ok", "timeout": -1}]}, code=2)
+        self.assertEqual(list((self.h / "jobs").iterdir()), [])
+        self.import_queue({"id": "bad-engine", "defaults": base,
+                           "tasks": [{"id": "a", "task": "ok"},
+                                     {"id": "b", "task": "ok", "agent": "dsh", "provider": "codex"}]}, code=2)
+        self.assertEqual(list((self.h / "jobs").iterdir()), [])
+
+    def test_queue_batch_replay_conflict_and_partial_import_recovery(self):
+        tasks = [sw.queue_task({"job": job, "task": "ok", "verify": "true"}, self.cwd) for job in ("a", "b")]
+        original = sw._prepare_job
+        calls = []
+
+        def interrupt(args, h):
+            if calls:
+                raise OSError("injected partial import")
+            calls.append(args.job)
+            return original(args, h)
+
+        with patch.object(sw, "_prepare_job", side_effect=interrupt), self.assertRaises(OSError):
+            sw.queue_import(self.h, "batch", tasks)
+        self.assertEqual(self.queue_states()["a"], "import_pending")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.cli("queue", "recover-import", "batch")
+        self.assertEqual(self.queue_states(), {"a": "ready", "b": "ready"})
+        self.assertTrue(sw.queue_import(self.h, "batch", tasks)["replayed"])
+        changed = copy.deepcopy(tasks)
+        changed[0]["task"] = "different"
+        with self.assertRaises(ValueError):
+            sw.queue_import(self.h, "batch", changed)
+
+    def test_queue_two_ticks_respect_capacity_and_gate_duration(self):
+        self.add_queue("one", "slow-counter")
+        self.add_queue("two", "slow-counter")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.cli("queue", "tick"), range(2)))
+        self.assertEqual(sum(len(json.loads(r.stdout)["started"]) for r in results), 1)
+        self.wait_queue_terminal("one")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("two")
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "2")
+
+    def test_queue_import_recovers_crash_after_initial_metadata(self):
+        tasks = [sw.queue_task({"job": "partial", "task": "queue-a", "verify": "test -s a.txt"}, self.cwd)]
+        original = sw.save_meta
+
+        def interrupt(d, meta):
+            original(d, meta)
+            raise OSError("crash after first metadata")
+
+        with patch.object(sw, "save_meta", side_effect=interrupt), self.assertRaises(OSError):
+            sw.queue_import(self.h, "initial-write", tasks)
+        d = self.h / "jobs/partial"
+        self.assertFalse((d / "task.md").exists())
+        self.cli("queue", "recover-import", "initial-write")
+        self.assertEqual((d / "task.md").read_text().strip(), "queue-a")
+        self.assertEqual((d / "verify.txt").read_text().strip(), "test -s a.txt")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("partial")
+        self.assertEqual(self.queue_states()["partial"], "complete")
+
+    def test_queue_review_refuses_unknown_verification_marker(self):
+        d = self.add_queue("one")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("one")
+        meta = sw.load_meta(d)
+        meta["verification_pid"] = 99999999
+        sw.save_meta(d, meta)
+        self.cli("review", "one", "--ack-uncertain", code=2)
+        self.assertEqual(self.queue_states()["one"], "uncertain")
+
+    def test_queue_uncertain_admission_is_not_replayed_even_with_retry_budget(self):
+        d = self.add_queue("uncertain", "counter", "--max-attempts", "3")
+        with patch.object(sw, "spawn_round", side_effect=RuntimeError("crash after admission")), self.assertRaises(RuntimeError):
+            sw.queue_tick(self.h)
+        self.assertEqual(self.queue_states()["uncertain"], "uncertain")
+        self.cli("queue", "tick")
+        self.assertFalse((self.cwd / "runs.txt").exists())
+        self.cli("queue", "retry", "uncertain", code=2)
+        self.cli("queue", "retry", "uncertain", "--ack-uncertain")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("uncertain")
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+        self.assertEqual(sw.load_meta(d)["queue"]["attempts"], 2)
+
+    def test_queue_failure_blocks_children_and_manual_continue_reenters_queue(self):
+        self.add_queue("a", "queue-fail")
+        self.add_queue("b", "queue-b", "--depends-on", "a")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("a")
+        self.assertEqual(self.queue_states()["b"], "blocked_failure")
+        self.cli("queue", "tick")
+        self.assertFalse((self.cwd / "b.txt").exists())
+        self.cli("continue", "a", "queue-a")
+        self.assertEqual(len(sw.load_meta(self.h / "jobs/a")["rounds"]), 1)
+        self.assertEqual(self.queue_states()["a"], "ready")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("a")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("b")
+        self.assertEqual((self.cwd / "b.txt").read_text(), "B")
+
+    def test_queue_confirmation_review_and_integration_gate_dependencies(self):
+        d = self.add_queue("parent", "edit", "--isolate", "copy", "--require-confirmation", "--require-review")
+        self.add_queue("child", "ok", "--depends-on", "parent")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        self.assertEqual(sw.load_meta(d)["review"]["verdict"], "pass")
+        self.assertEqual(self.queue_states()["parent"], "awaiting_confirmation")
+        self.cli("confirm", "parent")
+        self.assertEqual(self.queue_states()["child"], "awaiting_integration")
+        self.cli("queue", "tick")
+        self.assertEqual(sw.load_meta(self.h / "jobs/child")["rounds"], [])
+        self.cli("apply", "parent", "--apply", "--verify-origin")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("child")
+
+    def test_queue_stop_and_resume_keep_active_worker_and_do_not_repeat(self):
+        self.add_queue("one", "slow-counter")
+        self.add_queue("two", "counter", "--depends-on", "one")
+        control = None
+        try:
+            control = json.loads(self.cli("queue", "start").stdout)
+            self.wait_for(lambda: (self.cwd / "slow.ready").exists())
+            self.cli("queue", "stop")
+            self.wait_queue_terminal("one")
+            self.assertEqual(self.queue_states()["two"], "ready")
+            self.cli("queue", "tick")
+            self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+            control = json.loads(self.cli("queue", "start").stdout)
+            self.wait_queue_terminal("two")
+            self.assertEqual((self.cwd / "runs.txt").read_text(), "2")
+        finally:
+            self.cli("queue", "stop")
+
+    def test_queue_auto_retry_limit_and_no_pipeline_bypass(self):
+        self.add_queue("retry", "counter", "--max-attempts", "2")
+        d = self.h / "jobs/retry"
+        meta = sw.load_meta(d)
+        meta["verify_cmd"] = "test $(cat runs.txt) -eq 2"
+        sw.save_meta(d, meta)
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("retry")
+        with patch.object(sw, "cmd_continue") as continuation:
+            self.assertFalse(sw._continue_job(self.h, "retry", "wrong", "verify_fail"))
+            continuation.assert_not_called()
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("retry")
+        self.assertEqual(self.queue_states()["retry"], "complete")
+        self.assertEqual(sw.load_meta(d)["queue"]["attempts"], 2)
+        self.assertIn("上一轮验收反馈", (d / "r2/task.md").read_text())
+        self.assertIn("test $(cat runs.txt) -eq 2", (d / "r2/task.md").read_text())
+        self.assertIn("[SW 验收契约]", (d / "r1/task.md").read_text())
+
+    def test_queue_scheduler_crash_restart_observes_existing_worker(self):
+        self.add_queue("one", "slow-counter")
+        self.add_queue("two", "counter", "--depends-on", "one")
+        try:
+            control = json.loads(self.cli("queue", "start").stdout)
+            self.wait_for(lambda: (self.cwd / "slow.ready").exists())
+            os.kill(control["runner"]["pid"], signal.SIGKILL)
+            self.wait_for(lambda: not sw.job_alive(control["runner"]["pid"]))
+            self.cli("queue", "start")
+            self.wait_queue_terminal("two")
+            self.assertEqual((self.cwd / "runs.txt").read_text(), "2")
+            self.assertEqual(len(sw.load_meta(self.h / "jobs/one")["rounds"]), 1)
+        finally:
+            self.cli("queue", "stop")
+
+    def test_queue_old_launcher_cannot_bypass_pending_retry_admission(self):
+        d = self.add_queue("pending")
+        meta = sw.load_meta(d)
+        meta["rounds"] = [{"n": 1}]
+        sw.save_meta(d, meta)
+        self.cli("_run", "--job", "pending", "--round", "1", code=1)
+        self.assertEqual(sw.load_meta(d)["state"], "queued")
+        self.assertFalse((d / "r1").exists())
+
+    def test_queue_cancel_during_gate_stops_process_and_releases_capacity(self):
+        script = self.cwd / "gate.py"
+        script.write_text("from pathlib import Path\nimport time\nPath('gate.ready').write_text('ready')\ntime.sleep(120)\n")
+        d = self.add_queue("gate")
+        meta = sw.load_meta(d)
+        meta["verify_cmd"] = shlex.quote(sys.executable) + " gate.py"
+        sw.save_meta(d, meta)
+        self.add_queue("next", "counter")
+        self.cli("queue", "tick")
+        self.wait_for(lambda: (self.cwd / "gate.ready").exists())
+        self.assertEqual(self.queue_states()["gate"], "verifying")
+        start = time.monotonic()
+        self.cli("cancel", "gate")
+        self.wait_queue_terminal("gate")
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(self.queue_states()["gate"], "canceled")
+        self.assertEqual(sw.load_json(d / "verdict.json")["exit"], 130)
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("next")
+
+    def test_queue_origin_gate_can_be_rechecked_without_reapplying(self):
+        d = self.add_queue("parent", "edit", "--isolate", "copy")
+        meta = sw.load_meta(d)
+        meta["verify_cmd"] = "test -f code.py && test ! -e forbid"
+        sw.save_meta(d, meta)
+        self.add_queue("child", "ok", "--depends-on", "parent")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("parent")
+        (self.cwd / "forbid").write_text("temporary environment failure")
+        self.cli("apply", "parent", "--apply", "--verify-origin", code=1)
+        self.assertEqual(self.queue_states()["child"], "awaiting_integration")
+        (self.cwd / "forbid").unlink()
+        self.cli("apply", "parent", "--apply", "--verify-origin")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("child")
+
+    def test_queue_capacity_two_counts_same_directory_waiters(self):
+        self.add_queue("one", "slow-counter")
+        self.add_queue("two", "slow-counter")
+        self.add_queue("three", "counter")
+        self.assertEqual(json.loads(self.cli("queue", "tick", "--max-active", "2").stdout)["started"], ["one", "two"])
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.wait_queue_terminal("one")
+        self.wait_queue_terminal("two")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("three")
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "3")
+
+    def test_prune_keeps_dependency_records_needed_by_queued_tasks(self):
+        self.add_queue("a")
+        self.add_queue("b", "ok", "--depends-on", "a")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("a")
+        self.cli("inbox", "--ack")
+        self.cli("prune", "--days", "0")
+        self.assertTrue((self.h / "jobs/a").exists())
+
+    def test_queue_unknown_quality_action_reserves_slot_and_checks_process(self):
+        d = self.add_queue("unknown")
+        self.add_queue("next", "counter")
+        meta = sw.load_meta(d)
+        meta.update(state="verified", outcome="ok", rounds=[{"n": 1}], verification_pid=99999999,
+                    verdict={"verdict": "pass"})
+        meta["queue"].update(admission="admitted", attempts=1)
+        sw.save_meta(d, meta)
+        log = d / "verify-logs"
+        log.mkdir()
+        (log / "process.json").write_text(json.dumps({"pid": os.getpid(), "process_started": sw.process_started(os.getpid()), "state": "running"}))
+        self.assertEqual(self.queue_states()["unknown"], "uncertain")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.cli("queue", "retry", "unknown", "--ack-uncertain", code=2)
+        (log / "process.json").write_text('{"state":"exited"}')
+        self.cli("queue", "retry", "unknown", "--ack-uncertain")
+        self.assertEqual(self.queue_states()["unknown"], "ready")
+
+    def test_queue_manual_completion_actions_obey_capacity(self):
+        self.add_queue("old")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("old")
+        self.add_queue("active", "slow-counter")
+        self.cli("queue", "tick")
+        self.wait_for(lambda: (self.cwd / "slow.ready").exists())
+        self.cli("review", "old", code=2)
+        self.cli("verify", "old", code=2)
+        self.wait_queue_terminal("active")
+        self.cli("verify", "old")
+        self.cli("review", "old")
+
+    def test_queue_cancel_during_review_stops_capture(self):
+        (self.cwd / "review.delay").write_text("delay")
+        d = self.add_queue("review", "ok", "--require-review")
+        self.cli("queue", "tick")
+        self.wait_for(lambda: (self.cwd / "review.ready").exists())
+        logs = Path(sw.load_meta(d)["review_pending"]["logs"])
+        self.wait_for(lambda: (logs / "execution.json").exists())
+        pid = sw.load_json(logs / "execution.json")["pid"]
+        self.cli("cancel", "review")
+        self.wait_queue_terminal("review")
+        self.assertFalse(sw.job_alive(pid))
+        self.assertEqual(self.queue_states()["review"], "canceled")
+
+    def test_queue_partial_import_recovery_rejects_changed_defaults(self):
+        tasks = [sw.queue_task({"job": name, "task": "ok", "verify": "true"}, self.cwd) for name in ("a", "b")]
+        original = sw._prepare_job
+        calls = []
+
+        def interrupt(args, h):
+            if calls:
+                raise OSError("injected partial import")
+            calls.append(args.job)
+            return original(args, h)
+
+        with patch.object(sw, "_prepare_job", side_effect=interrupt), self.assertRaises(OSError):
+            sw.queue_import(self.h, "partial", tasks)
+        sw.update_config(self.h, "worker.provider", "qwen")
+        self.cli("queue", "recover-import", "partial", code=2)
+        self.assertFalse((self.h / "jobs/b").exists())
+
+    def test_queue_import_replay_preserves_original_owner_across_sessions(self):
+        document = {"id": "cross-session", "defaults": {"cwd": str(self.cwd), "verify": "true"},
+                    "tasks": [{"id": "a", "task": "ok"}]}
+        self.env["DSH_SESSION_ID"] = "session-one"
+        self.import_queue(document)
+        self.env["DSH_SESSION_ID"] = "session-two"
+        result = json.loads(self.import_queue(document).stdout)
+        self.assertTrue(result["replayed"])
+        self.assertEqual(sw.load_meta(self.h / "jobs/a")["owner"], "session-one")
+
+
 
 
 if __name__ == "__main__":

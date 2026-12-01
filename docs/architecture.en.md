@@ -18,6 +18,8 @@
 
 Event consumption and error handling run in the same `sw agent` process. Automatic reviews and automatic retries for stalled tasks are disabled by default. Processing follows the `pipeline` configuration.
 
+Pool tasks use a background `sw queue start` scheduler and the same job records: priority/dependencies → capacity admission → worker → gate/optional review → optional confirmation/integration → successor. Bounded failure retries return to admission. Uncertain work reserves a slot for inspection; pipeline cannot dispatch a replacement. Stopping scheduling leaves existing workers running. See the [task pool guide](queue.en.md).
+
 ### Path of one task
 
 ```mermaid
@@ -52,10 +54,11 @@ sequenceDiagram
 | Supervisor | agent preset | talk, dispatch, supervise, verify, report; never writes product code | user message |
 | `sw run` | CLI | run a worker in the foreground; inside a DSH background job it becomes a DSH job (panel + completion notice) | bash tool |
 | `sw dispatch` | CLI | detached run (survives closing the session); pair with `sw wait` | long/out-of-session work |
+| `sw queue` | CLI / scheduler | durable contracts, priority, dependencies, capacity and successor completion gates | start / tick |
 | Worker | child process | actual work: `dsh headless` / `codex exec` / `opencode run` / `claude -p` | spawned by sw |
 | `sw verify` | CLI | re-run the gate (command + artifact glob) → `verdict.json` | after settle / manual |
-| `sw review --bg` | CLI | read-only codex review → `review.md` + `VERDICT: PASS/FAIL` | critical changes |
-| `sw plan --bg` | CLI | read-only codex plan → `plans/<ts>-plan.md` | before implementation |
+| `sw review --bg` | CLI | read-only review, default dsh → `review.md` + `VERDICT: PASS/FAIL` | critical changes |
+| `sw plan --bg` | CLI | read-only planning, default dsh → `plans/<ts>-plan.md` | before implementation |
 | `sw continue` | CLI | resume the worker's own session/thread | gate/review failure |
 | `sw agent` | daemon | event consumer: settle → review → continue, quota fallback | registry deltas |
 | `sw patrol` | daemon | reconciliation: reap dead jobs, stall alerts, idle self-exit | every 120s |
@@ -67,15 +70,16 @@ sequenceDiagram
 ~/.dsh/workers/
 ├── config.json           worker defaults · patrol · pipeline rules
 ├── registry.jsonl        dispatch start settle verify review continue stalled reaped fallback
+├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md (read-only)
 ├── jobs/<job>/
 │   ├── meta.json         state machine + session_id + rounds[] + verdict + review
 │   ├── task.md           task text            verify.txt  gate
 │   ├── overlay.yml       generated per provider/model
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · stdout/stderr · result.md
 │   ├── verdict.json      gate evidence
-│   └── review.md         codex review verdict
+│   └── review.md         review verdict
 ├── notices/<owner>.jsonl completion / stall notices per session
-├── plans/<ts>-plan.md    codex plans
+├── plans/<ts>-plan.md    plans
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```
 

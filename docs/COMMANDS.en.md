@@ -42,6 +42,23 @@ Output: `job_started` → `worker_session` → mirrored activity → final JSON.
 Detached (survives closing the session). **Not in the Jobs panel, no completion notice** —
 attach a wake-up job: `sw wait <job> --timeout 3600` with `run_in_background: true`.
 
+## Durable task pool
+
+| Command | Purpose |
+|---|---|
+| `sw queue add "<task>" --job ID --verify "<gate>" [run options]` | Persist only; supports `--priority P0..P3` and repeatable `--depends-on ID` |
+| `sw queue import --file tasks.json` | Validate the entire contract, execution settings and DAG before committing |
+| `sw queue recover-import BATCH` | Explicitly recover a preparing batch after inspection |
+| `sw queue start [--max-active N]` / `sw queue stop` | Background scheduling / pause admission; capacity defaults to 1, existing workers continue |
+| `sw queue tick [--max-active N]` | One pass, respecting pause, capacity and dependency gates |
+| `sw queue status [--owner ID]` | States, blocking reasons, capacity and scheduler status |
+| `sw queue retry ID [--message "correction"] [--ack-uncertain]` | Explicit requeue; known live execution still blocks retry |
+| `sw queue export [--out backlog.md]` | Generate a read-only Markdown view |
+
+Every task needs a gate. Automatic attempts default to one; `--max-attempts 1..10` raises the explicit budget. P0 gets the next admission first; peers use FIFO, without interrupting active work. Isolated tasks require `apply --apply --verify-origin` before successors by default; `--delivery-only` opts out. `--require-review` and `--require-confirmation` add completion gates. Managed `continue` requeues; manual verification/review also obeys capacity.
+
+Batch replay does not redispatch. See the [task pool guide](queue.en.md) for JSON examples and uncertainty/recovery semantics.
+
 ## Observe
 
 | Command | Meaning |

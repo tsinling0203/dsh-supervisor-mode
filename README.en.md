@@ -28,6 +28,7 @@ See the [architecture guide](docs/architecture.en.md) for component responsibili
 
 - **Independent execution.** Each worker has its own process and session, works in the directory set by `--cwd`, and saves separate execution logs.
 - **Optional workspace isolation.** Copy mode or a detached Git worktree preserves actual starting files. Preview and explicitly integrate verified delivery with `apply`; undo from its backup with `unapply`.
+- **Durable task pool.** `sw queue` adds priority, dependency DAGs, admission limits, stop/resume and explicit retry budgets. Review, confirmation and isolated delivery integration can gate successors. See the [task pool guide](docs/queue.en.md).
 - **Repeatable verification.** Set an acceptance command with `--verify`. It runs automatically after the worker finishes and writes the result to `verdict.json`.
 - **Evidence and test protection.** `sw verify JOB_ID --check` detects workspace and artifact changes since verification. Add `--protect-tests` when dispatching to audit removed tests, fewer assertions and skip markers. See [commands](docs/COMMANDS.en.md#verify--repair).
 - **Targeted follow-up.** Use `sw continue` to send corrections. It resumes the worker's session when a session ID is available.

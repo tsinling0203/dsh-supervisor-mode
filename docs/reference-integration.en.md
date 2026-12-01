@@ -29,8 +29,9 @@ The Python 3.9 CLI uses independent implementations with the standard library. S
 | Metrics | Verification coverage/pass rate, first-round passes and duration samples; unknown tokens/cost remain null |
 | Native session continuation | Existing CLI session/thread support retained; no claimed live process takeover or ACP support |
 | Process handling | Independent worker/gate process groups, TERM then KILL, PID identity checks and legacy PID compatibility; Windows not tested |
+| Priority pools and dependency DAGs | Core integrated: P0–P3 with FIFO peers, admission capacity, failed-dependency blocking, review/confirmation/integration gates, batch journaling and uncertainty recovery; authoritative JSON and read-only Markdown. See the [guide](queue.en.md) |
 
-Still in the broader integration goal: priority/dependency pools and DAG scheduling, automatic merge/commit attribution policies, MCP/IPC and RPC/ACP adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a paginated workbench.
+Still in the broader integration goal: active P0 preemption and editable Markdown conflict handling, automatic merge/commit attribution policies, MCP/IPC and RPC/ACP adapters, live steering and permission dialogs, cross-host wake routing, structured experiment/job-link contracts, token provenance, sparse indexes, event compaction and a paginated workbench.
 These require further implementation or host verification. The [acceptance ledger](integration-plan.md) keeps the full objective open; this milestone does **not** claim all upstream advantages are complete.
 
 Offline tests use the real CLI with temporary directories and a local fake dsh. The first native DSH file task on 2026-12-01 hit the OpenCode Go monthly quota (HTTP 429), correctly recording execution error and failed verification.
@@ -42,6 +43,8 @@ At the user's direction, the native check was repeated on **ali token plan DSF**
 - Replaying the continuation request ID created no third round; lifecycle pagination and acknowledgement of both notices passed.
 - Restore preview listed both added files. Applying restoration backed them up, removed them and invalidated prior verification evidence.
 
-Further DSH checks in this chat use the ali/qwen route. This validates the current CLI file-task chain, not other engines, Windows or deferred functionality.
+Most further checks use ali/qwen. On 2026-12-02, after the user reported restored OpenCode Go availability, a native `--provider opencode` file task passed with exit 0, correct artifact and passing gate. This does not validate other engines, Windows or deferred functionality.
 
 A subsequent native check configured qwen as the default without a per-run provider override. DSF read actual dirty starting content in a detached worktree, produced delivery without touching the origin, and passed preview, backup/application, origin gate and undo. Background plan/review used the same default route successfully. Offline checks also cover silent timeout, noisy stderr, false PASS after nonzero exit, workspace changes during review, competing integrations and explicit recovery after an injected post-unlink disk failure.
+
+On 2026-12-02, a native ali DSF two-task DAG passed. The first isolated task produced A, passed its gate and review, and blocked its successor until confirmation and verified origin application. The second then read the integrated A and produced A-B; both completed after application. Batch replay added no rounds, Markdown export passed, and the scheduler was stopped. Offline checks cover simultaneous ticks, cwd waiters within capacity, scheduler kill/restart, partial imports, uncertain admission without replay, cancellation during gates/review, and capacity limits on manual completion actions.

@@ -60,6 +60,23 @@ sw wait <job> --timeout 3600
 
 ---
 
+## 持久化任务池
+
+| 命令 | 说明 |
+|---|---|
+| `sw queue add "<任务>" --job ID --verify "<gate>" [run 参数]` | 只写任务；支持 `--priority P0..P3`、可重复 `--depends-on ID` |
+| `sw queue import --file tasks.json` | 校验整批字段、执行配置与 DAG，再提交持久化任务契约 |
+| `sw queue recover-import BATCH` | 检查现场后，显式恢复中断的 preparing 批次 |
+| `sw queue start [--max-active N]` / `sw queue stop` | 后台调度 / 暂停新准入；默认容量 1，已有 worker 继续 |
+| `sw queue tick [--max-active N]` | 单次准入，遵守暂停、容量和依赖门 |
+| `sw queue status [--owner ID]` | 队列状态、阻断原因、容量与调度器状态 |
+| `sw queue retry ID [--message "修正要求"] [--ack-uncertain]` | 显式重新排队；已知活跃执行不能绕过 |
+| `sw queue export [--out backlog.md]` | 生成只读 Markdown 视图 |
+
+每项必须有 gate。自动尝试默认 1 次，`--max-attempts 1..10` 显式增加预算；P0 优先获得下一次准入，同级 FIFO，不打断运行任务。隔离任务默认等 `apply --apply --verify-origin` 后才放行依赖，可显式 `--delivery-only`。`--require-review` / `--require-confirmation` 增加相应完成门。受管理任务的 `continue` 只排队；手工验收 / 审查也遵守容量。
+
+批次 ID 重放不重复派活；中断和不确定性恢复、完整 JSON 示例见[任务池指南](queue.md)。
+
 ## 观测
 
 | 命令 | 说明 |

@@ -2,7 +2,7 @@
 
 **中文** · [English](architecture.en.md)
 
-最后更新：2026-11-30 · 由 `sw` CLI + 两个 Cordis bundle 组成
+最后更新：2026-12-02 · 由 `sw` CLI + 两个 Cordis bundle 组成
 
 ## 1. 全景
 
@@ -17,6 +17,8 @@
 - 面板通过 `sw serve` 读取记录，展开时每 2 秒刷新，收起时每 5 秒刷新。面板请求还会触发 `patrol` / `agent` 保活。
 
 事件反馈与错误处置由同一个 `sw agent` 进程处理。自动审查默认关闭，停滞自动续跑默认关闭，具体处理受 `pipeline` 配置约束。
+
+队列任务由 `sw queue start` 的后台调度器读取同一份 job 记录：优先级 / 依赖 → 容量准入 → worker → gate / 可选审查 → 可选确认 / 集成 → 后继。失败按明确的尝试预算回到准入；不确定执行保留位置并等待检查，pipeline 不另派替代任务。停止调度不停止已有 worker。详见[任务池指南](queue.md)。
 
 ### 一次任务的路径
 
@@ -52,10 +54,11 @@ sequenceDiagram
 | Supervisor（主会话） | dsh preset | 对话、派发、监督、验收、汇报；不写业务代码 | 用户消息 |
 | `sw run` | CLI | 前台跑 worker（放进 dsh 后台 job → 面板可见 + 完成自动通知） | 主会话 bash 工具 |
 | `sw dispatch` | CLI | detached 跑 worker（会话关掉也活着），须配 `sw wait` 唤醒器 | 需要脱离会话时 |
+| `sw queue` | CLI / 后台调度器 | 持久化任务契约、优先级、依赖与容量；完成门放行后继 | start / tick |
 | Worker | 子进程 | 真正干活：`dsh headless` / `codex exec` / `opencode run` / `claude -p` | sw spawn |
 | `sw verify` | CLI | 复跑 gate（命令 + 产物 glob）→ `verdict.json` | settle 后 / 手动 |
-| `sw review --bg` | CLI | codex 只读审查 → `review.md` + `VERDICT: PASS/FAIL` | 关键改动 |
-| `sw plan --bg` | CLI | codex 只读规划 → `plans/<ts>-plan.md` | 动工前 |
+| `sw review --bg` | CLI | 默认 dsh 只读审查 → `review.md` + `VERDICT: PASS/FAIL` | 关键改动 |
+| `sw plan --bg` | CLI | 默认 dsh 只读规划 → `plans/<ts>-plan.md` | 动工前 |
 | `sw continue` | CLI | 用 worker 自己的 session/thread 续跑（修复而非重做） | gate/review fail |
 | `sw agent` | 常驻 | 事件消费者：幂等处理 settle/review/stalled | registry 增量 |
 | `sw patrol` | 常驻 | 对账兜底：进程死了 reap、10 分钟无事件告警、空闲 1h 自退 | 每 120s |
@@ -72,7 +75,7 @@ sequenceDiagram
 3. Supervisor 回一行「已派 worker w-…，预计 N 分钟」→ **结束本轮**（不阻塞）。
 4. Worker 跑完 → dsh 后台 job 完成通知 → Supervisor 被唤醒。
 5. `sw verify <job>`（gate）；fail → `sw continue <job> "<差异>"`。
-6. 关键改动：`sw review <job> --bg` → codex 给 `VERDICT`。
+6. 关键改动：`sw review <job> --bg` → 默认 dsh 给 `VERDICT`。
 7. 汇报：`job / outcome / verdict / 产物路径`。
 
 ## 4. 数据布局
@@ -81,15 +84,16 @@ sequenceDiagram
 ~/.dsh/workers/
 ├── config.json           worker 默认（agent/provider/model/effort/patch）· patrol 间隔 · pipeline 规则
 ├── registry.jsonl        全局事件流：dispatch start settle verify review continue stalled reaped fallback
+├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md（只读）
 ├── jobs/<job>/
 │   ├── meta.json         状态机：state/outcome/session_id/rounds[]/verdict/review/pipeline
 │   ├── task.md           任务书原文        verify.txt   gate
 │   ├── overlay.yml       按 provider 自动生成的 worker overlay
 │   ├── r1/ r2/ …         events.jsonl · mirror.log（think/tool/result/say）· stdout/stderr · result.md
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
-│   └── review.md         codex 审查结论
+│   └── review.md         审查结论
 ├── notices/<owner>.jsonl 完工/卡住通知（按会话归属）
-├── plans/<ts>-plan.md    codex 规划稿
+├── plans/<ts>-plan.md    规划稿
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```
 
@@ -116,9 +120,11 @@ agent  ──► settle →（gate fail）continue 一次
 | opencode | dsh | deepseek-v4.1-flash | high | opencode-go 额度 |
 | codex | codex | gpt-6.1-sol | high | 规划/审查/疑难；走 `~/.codex/.env` 代理 |
 
-## 7. 当前实测
+## 7. 历史实测（2026-11-30）
 
 - job 累计 **135**：verified 85 · canceled 28 · settled 22；引擎分布 dsh 121 / codex 11 / opencode 3
 - 小任务墙钟：dsh-fast 5s · opencode 6s · codex(gpt-6.1-sol/high) 20–75s
 - 真实长任务：40–58 步 / 549–656s；缓存命中率 94.7%–97.4%
 - 模式：只有 `监督模式`（bundle 130 行 / 5.4 KB）；默认 worker 一律 dsh，codex/opencode/claude 仅显式指定
+
+当前融合版本的离线与真实 DSH 验证、适用边界见[集成记录](reference-integration.md)，后续验收见[账本](integration-plan.md)。

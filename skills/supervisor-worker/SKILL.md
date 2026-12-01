@@ -68,6 +68,19 @@ sw config show
 
 ## 一次完整循环（照抄执行）
 
+### 有依赖的持久化任务池
+
+一批需要优先级、依赖与明确验收门的任务，用 `sw queue add` 或 `sw queue import --file tasks.json` 建立契约，再 `sw queue start --max-active N` 后台调度；默认容量 1、默认引擎 dsh。每项必须有 gate。`sw queue status` 返回阻断原因，`export` 是只读 Markdown 视图。
+
+- P0 优先获得下一次准入，同级 FIFO，不打断已有任务。自动尝试默认仅一次，`--max-attempts` 明确增加预算。
+- `--require-review` 自动审查，`--require-confirmation` 等本轮确认；隔离任务默认等 `apply --apply --verify-origin` 后才放行依赖。
+- `stop` 只停调度，已有 worker 继续；`start` 观察原 job。不要因等待超时、缺少句柄或 uncertain 重派替代任务。
+- 受管理 job 的 `continue` 只重新排队；pipeline / fallback 不绕过容量。已知存活执行不能通过 `retry --ack-uncertain` 绕过；先检查进程与副作用。
+- 批次重放不增加轮次，部分导入需检查后 `recover-import BATCH`。完整契约见仓库 `docs/queue.md`。
+- Worker 只完成本轮工作和最终答复，不改任务池、确认通知、派生替代 worker 或向主会话注入汇报；机器 gate 与后续调度归 supervisor。
+
+### 单任务派发与监督
+
 1. **派发**（默认 `sw run` = dsh 的 job）
    ```bash
    # 主会话这样调（run_in_background: true）：

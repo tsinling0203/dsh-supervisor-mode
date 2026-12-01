@@ -38,7 +38,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -291,7 +291,7 @@ def new_job_id() -> str:
 
 
 def validate_job_id(job: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", job):
+    if not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", job):
         die("invalid job ID")
 
 
@@ -358,6 +358,8 @@ def _prepare_job(a, h: Path) -> tuple[str, Path, dict]:
         "snapshot_max_bytes": getattr(a, "snapshot_max_mb", 100) * 1024 * 1024,
         "snapshot_max_files": getattr(a, "snapshot_max_files", 10000),
     }
+    if getattr(a, "queue_record", None):
+        meta["queue"] = a.queue_record
     save_meta(d, meta)
     (d / "task.md").write_text(a.task + "\n", "utf-8")
     if a.verify:
@@ -392,7 +394,10 @@ def cmd_run(a) -> int:
     return 0 if ok else 1
 
 
-def spawn_round(a, h: Path, d: Path, meta: dict, task: str, kind: str) -> None:
+def spawn_round(a, h: Path, d: Path, meta: dict, task: str, kind: str, _locked=False) -> None:
+    if not _locked:
+        with file_lock(d / "job.lock"):
+            return spawn_round(a, h, d, meta, task, kind, _locked=True)
     n = len(meta["rounds"]) + 1
     rd = d / f"r{n}"
     rd.mkdir(exist_ok=True)
@@ -408,8 +413,10 @@ def spawn_round(a, h: Path, d: Path, meta: dict, task: str, kind: str) -> None:
     env["SW_HOME"] = str(h)
     log = (d / "supervisor.log").open("a", encoding="utf-8")
     try:
-        subprocess.Popen(args, cwd=str(d), stdout=log, stderr=log,
-                         stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        proc = subprocess.Popen(args, cwd=str(d), stdout=log, stderr=log,
+                                stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        meta.update(launcher_pid=proc.pid, launcher_started=process_started(proc.pid))
+        save_meta(d, meta)
     finally:
         log.close()
 
@@ -497,7 +504,9 @@ def cmd__run(a) -> int:
     d = h / "jobs" / a.job
     meta = load_meta(d)
     n = a.round
-    if n != len(meta.get("rounds") or []) or meta.get("state") != "queued":
+    if n < 1 or n != len(meta.get("rounds") or []) or meta.get("state") != "queued":
+        return 1
+    if meta.get("queue") and (meta["queue"].get("admission") != "admitted" or meta["queue"].get("admitted_round") != n):
         return 1
     rd = d / f"r{n}"
     rd.mkdir(exist_ok=True)
@@ -515,6 +524,10 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         current = load_meta(d)
         if current.get("state") != "queued" or n != len(current.get("rounds") or []) or job_alive(current.get("watcher_pid")):
             return 1
+        if current.get("queue") and (current["queue"].get("admission") != "admitted" or current["queue"].get("admitted_round") != n):
+            return 1
+        meta.clear()
+        meta.update(current)
         meta.update(watcher_pid=os.getpid())
         save_meta(d, meta)
     try:
@@ -559,6 +572,15 @@ def _mirror(line: str) -> None:
 def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
               session_id: str | None, mirror: bool = False) -> int:
     rec = round_rec(meta, n)
+    if meta.get("queue"):
+        task += ("\n\n[SW 验收契约]\n"
+                 f"任务：{meta['job']}，轮次：{n}\n"
+                 f"工作目录：{meta['cwd']}\n验收命令：{meta.get('verify_cmd')}\n"
+                 f"产物：{json.dumps(meta.get('expect') or [], ensure_ascii=False)}\n"
+                 f"允许变更：{json.dumps(meta.get('scope') or ['按任务要求'], ensure_ascii=False)}\n"
+                 "只在本轮工作目录执行。不要另派 sw job、修改任务池/通知或向主会话注入报告。"
+                 "完成后以最终答复交回结果；机器验收和后续调度由 supervisor 负责。\n")
+        (rd / "task.md").write_text(task, "utf-8")
     ev_path = rd / "events.jsonl"
     err = (rd / "stderr.log").open("w", encoding="utf-8")
     ev_out = ev_path.open("w", encoding="utf-8")
@@ -831,6 +853,13 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             save_meta(d, meta)
             registry(h, "verify", meta, verdict="error", error=repr(e))
 
+    if meta.get("queue") and meta.get("state") == "verified" and (
+            meta["queue"].get("require_review") or pipeline_config(h).get("autoReview")):
+        review = argparse.Namespace(home=str(h), job=meta["job"], agent=pipeline_config(h).get("reviewAgent") or "dsh",
+                                    model=None, effort=None, prompt=None, bg=False)
+        cmd_review(review)
+        meta = load_meta(d)
+
     if meta.get("snapshot"):
         changes = record_changes(h, d, meta)
         if changes["outside_scope"] and not meta.get("verdict"):
@@ -993,15 +1022,26 @@ def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
     with (out_dir / "stdout.log").open("wb") as out, (out_dir / "stderr.log").open("wb") as err:
         proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=out, stderr=err,
                                 stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
+        process = {"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None,
+                   "process_started": process_started(proc.pid), "state": "running", "started": started}
         deadline = time.monotonic() + max(1, timeout)
-        timed_out = False
-        while proc.poll() is None:
-            if time.monotonic() >= deadline or (canceled and canceled()):
-                timed_out = True
-                stop_worker({"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None}, proc)
-                break
-            time.sleep(0.05)
-        code = proc.wait()
+        timed_out, was_canceled = False, False
+        try:
+            write_atomic(out_dir / "process.json", json.dumps(process))
+            while proc.poll() is None:
+                was_canceled = bool(canceled and canceled())
+                if time.monotonic() >= deadline or was_canceled:
+                    timed_out = not was_canceled
+                    stop_worker(process, proc)
+                    break
+                time.sleep(0.05)
+            code = proc.wait()
+        finally:
+            if proc.poll() is None:
+                stop_worker(process, proc)
+                proc.wait()
+        process.update(state="exited", exit=code, ended=now())
+        write_atomic(out_dir / "process.json", json.dumps(process))
     tails, failures, complete = [], set(), True
     for name in ("stdout.log", "stderr.log"):
         path = out_dir / name
@@ -1023,7 +1063,8 @@ def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
                     complete = False
                 else:
                     failures.update(ids)
-    return {"cmd": cmd, "exit": 124 if timed_out else code, "timed_out": timed_out,
+    return {"cmd": cmd, "exit": 130 if was_canceled else 124 if timed_out else code,
+            "process_exit": code, "timed_out": timed_out, "canceled": was_canceled,
             "started": started, "ended": now(), "failures": sorted(failures),
             "stdout_tail": tails[0][-4000:], "stderr_tail": tails[1][-2000:],
             "logs": str(out_dir), "failure_ids_complete": complete}
@@ -1128,7 +1169,7 @@ def cmd_apply(a) -> int:
         meta = load_meta(d)
         if not meta.get("isolation") or meta["isolation"].get("state") != "ready":
             die("apply requires an isolated workspace")
-        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")):
+        if meta.get("state") != "verified" or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid")):
             die("apply requires a finished, verified worker")
         receipt = load_json(d / "verdict.json") or {}
         evidence = workspace_evidence(meta["cwd"], h, meta.get("expect") or [])
@@ -1165,9 +1206,17 @@ def cmd_apply(a) -> int:
             print(json.dumps({"job": a.job, "applied": False, "conflicts": sorted(set(conflicts))}, ensure_ascii=False))
             return 1
         if previous:
+            if a.apply and a.verify_origin:
+                result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
+                previous.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result,
+                                reverified_at=now(), after={name: file_digest(safe_file(origin, name)) for name in names})
+                write_atomic(d / "integration.json", json.dumps(previous, ensure_ascii=False, indent=2))
+                meta["integration"] = {key: previous[key] for key in ("state", "backup", "origin", "ended")}
+                save_meta(d, meta)
+                registry(h, "integration_verify", meta, verdict="pass" if result["exit"] == 0 else "fail")
             print(json.dumps({"job": a.job, "applied": True, "replayed": True,
                               "origin_verified": previous.get("state") == "verified"}, ensure_ascii=False))
-            return 0
+            return 1 if previous.get("state") == "verification_failed" else 0
         if not a.apply:
             print(json.dumps({"job": a.job, "applied": False, "preview": True, "files": names}, ensure_ascii=False))
             return 0
@@ -1331,7 +1380,7 @@ def cmd_restore(a) -> int:
     d = job_dir(h, a.job)
     with workspace_lease(h, d, load_meta(d), cancelable=False), file_lock(d / "job.lock"):
         meta = load_meta(d)
-        if meta.get("state") in ("queued", "running") or job_alive(meta.get("verification_pid")):
+        if meta.get("state") in ("queued", "running") or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid")):
             die("cannot restore an active job")
         before, changes = load_json(d / "snapshot.json"), load_json(d / "changes.json")
         if not before or not changes or changes.get("round") != len(meta.get("rounds") or []):
@@ -1484,7 +1533,8 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                  timeout: int, allow_test_changes: bool) -> dict:
     if meta.get("strict_tests"):
         validate_test_command(cmd)
-    gate = execute_gate(cmd, meta["cwd"], d / "verify-logs", timeout)
+    gate = execute_gate(cmd, meta["cwd"], d / "verify-logs", timeout,
+                        canceled=lambda: load_meta(d).get("state") == "canceled")
     code, out, err = gate["exit"], gate["stdout_tail"], gate["stderr_tail"]
     base = load_json(d / "baseline-verdict.json") if meta.get("baseline") else None
     comparison = None
@@ -1581,8 +1631,25 @@ def cmd_verify(a) -> int:
     if meta.get("state") in ("queued", "running", "canceled"):
         die("verification requires a settled worker")
     expect = a.expect or meta.get("expect") or []
-    v = run_verify(h, d, meta, cmd=cmd, expect=expect,
-                   allow_test_changes=getattr(a, "allow_test_changes", False))
+    queued = bool(meta.get("queue"))
+    if queued:
+        with file_lock(queue_dir(h) / "queue.lock"), file_lock(d / "job.lock"):
+            meta = load_meta(d)
+            if meta.get("verification_pid") or meta.get("review_pending") or queue_action_alive(d, meta):
+                die("previous completion action is active or uncertain; inspect it before verification")
+            queue_check_capacity(h, a.job)
+            meta["verification_pid"] = os.getpid()
+            save_meta(d, meta)
+    try:
+        v = run_verify(h, d, meta, cmd=cmd, expect=expect,
+                       allow_test_changes=getattr(a, "allow_test_changes", False))
+    finally:
+        if queued:
+            with file_lock(d / "job.lock"):
+                current = load_meta(d)
+                if current.get("verification_pid") == os.getpid():
+                    current.pop("verification_pid", None)
+                    save_meta(d, current)
     print(json.dumps({"job": a.job, **{k: v[k] for k in ("verdict", "exit", "expect_ok")},
                       "file": str(d / "verdict.json")}, ensure_ascii=False))
     return 0 if v["verdict"] == "pass" else 1
@@ -1694,6 +1761,8 @@ def cmd_notify(a) -> int:
 def cmd_continue(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
+    if load_meta(d).get("queue"):
+        return queue_retry(h, a.job, a.message, getattr(a, "ack_uncertain", False), a.session_id)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
         if meta.get("retired"):
@@ -1719,13 +1788,14 @@ def cmd_continue(a) -> int:
         meta["outcome"] = None
         meta["verdict"] = None
         meta["review"] = None
+        meta.pop("review_pending", None)
         meta["result"] = None
         meta["confirmation"] = None
         meta.update(pid=None, pgid=None, process_started=None, started=None, settled=None, watcher_pid=None)
         meta.pop("verification_pid", None)
         save_meta(d, meta)
         try:
-            spawn_round(a, h, d, meta, task=a.message, kind="continue")
+            spawn_round(a, h, d, meta, task=a.message, kind="continue", _locked=True)
         except OSError as error:
             meta.update(state="settled", outcome="error")
             save_meta(d, meta)
@@ -1818,7 +1888,7 @@ def cmd_log(a) -> int:
                     print(fmt_event(line), flush=True)
                 pos = len(txt)
             m = load_meta(d)
-            if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid")):
+            if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid")) and not job_alive(m.get("watcher_pid")):
                 print(f"-- settled: outcome={m.get('outcome')} verdict={(m.get('verdict') or {}).get('verdict')}")
                 return 0
             if deadline and time.time() > deadline:
@@ -1872,7 +1942,7 @@ def cmd_wait(a) -> int:
     while pending:
         for j in list(pending):
             meta = load_meta(job_dir(h, j))
-            if meta.get("state") in ("settled", "verified", "canceled") and not job_alive(meta.get("verification_pid")):
+            if meta.get("state") in ("settled", "verified", "canceled") and not job_alive(meta.get("verification_pid")) and not job_alive(meta.get("watcher_pid")):
                 done[j] = summarize(h / "jobs" / j, meta)
                 pending.remove(j)
         if not pending:
@@ -1894,6 +1964,20 @@ def job_alive(pid) -> bool:
         return False
     try:
         os.kill(int(pid), 0)
+        if sys.platform.startswith("linux"):
+            try:
+                state = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].lstrip()[:1]
+                if state in ("Z", "X"):
+                    return False
+            except (OSError, IndexError):
+                pass
+        elif sys.platform == "darwin":
+            try:
+                result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=1)
+                if result.returncode == 0 and result.stdout.strip().startswith("Z"):
+                    return False
+            except (OSError, subprocess.SubprocessError):
+                pass
         return True
     except Exception:
         return False
@@ -2014,6 +2098,11 @@ def stop_worker(meta: dict, proc=None) -> None:
                 return
         except ProcessLookupError:
             return
+        except PermissionError:
+            # macOS may report EPERM while a terminated group leader is being
+            # reaped. Keep waiting; an actual TERM/KILL permission failure must
+            # still propagate rather than claiming the group stopped.
+            pass
         time.sleep(0.05)
     signal_process(getattr(signal, "SIGKILL", signal.SIGTERM))
 
@@ -2023,17 +2112,23 @@ def cmd_cancel(a) -> int:
     d = job_dir(h, a.job)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
-        if meta.get("state") not in ("queued", "running"):
+        worker_active = meta.get("state") in ("queued", "running")
+        if meta.get("queue") and meta.get("state") == "queued" and meta["queue"].get("admission") == "admitted" and meta.get("rounds") and not any(
+                job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
+            meta["queue"]["admission"] = "uncertain"
+        if meta.get("state") not in ("queued", "running") and not job_alive(meta.get("verification_pid")) and not job_alive(meta.get("watcher_pid")):
             print(json.dumps({"job": a.job, "state": meta.get("state"),
                               "note": "worker is already terminal"}, ensure_ascii=False))
             return 0
-        try:
-            check_worker_identity(meta)
-        except RuntimeError as error:
-            die(str(error))
+        if worker_active:
+            try:
+                check_worker_identity(meta)
+            except RuntimeError as error:
+                die(str(error))
         meta.update(state="canceled", outcome="canceled", settled=now())
         save_meta(d, meta)
-        stop_worker(meta)
+        if worker_active:
+            stop_worker(meta)
         registry(h, "cancel", meta)
         emit_notice(h, d, meta)
     print(json.dumps({"job": a.job, "state": "canceled"}, ensure_ascii=False))
@@ -2995,7 +3090,7 @@ def cmd__serve(a) -> int:
 
 def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = None,
                       sandbox: str = "read-only", timeout: int = 1500,
-                      effort=None, provider=None, patch=None, h=None, log_dir=None) -> dict:
+                      effort=None, provider=None, patch=None, h=None, log_dir=None, canceled=None) -> dict:
     """跑一次「只读」agent（codex/claude/dsh），返回最终文本与会话 id。"""
     h = h or home(argparse.Namespace())
     log_dir = Path(log_dir) if log_dir else h / "captures" / uuid.uuid4().hex
@@ -3026,10 +3121,14 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
             proc = subprocess.Popen(cmd, cwd=cwd, stdin=source if stdin_arg is None else stdin_arg,
                                     stdout=out, stderr=err, text=True, encoding="utf-8",
                                     errors="replace", env=env_cap, start_new_session=os.name != "nt")
+            meta.update(pid=proc.pid, pgid=proc.pid if os.name != "nt" else None,
+                        process_started=process_started(proc.pid), state="running")
+            write_atomic(log_dir / "execution.json", json.dumps(meta, ensure_ascii=False, indent=2))
             deadline = time.monotonic() + max(0.01, timeout)
             while proc.poll() is None:
-                if time.monotonic() >= deadline:
-                    error = "timeout"
+                canceled_now = bool(canceled and canceled())
+                if time.monotonic() >= deadline or canceled_now:
+                    error = "canceled" if canceled_now else "timeout"
                     stop_worker({"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None}, proc)
                     break
                 time.sleep(0.05)
@@ -3111,6 +3210,8 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
         stream.seek(max(0, errors.stat().st_size - 3000))
         stderr = stream.read().decode("utf-8", errors="replace")
     error = error or (f"process exited {code}" if code else None) or ("empty response" if not text.strip() else None)
+    meta.update(state="exited", exit=code, error=error, ended=now())
+    write_atomic(log_dir / "execution.json", json.dumps(meta, ensure_ascii=False, indent=2))
     return {"text": text, "session": session, "error": error, "code": code,
             "stderr": stderr, "secs": int(time.monotonic() - started), "logs": str(log_dir)}
 
@@ -3139,13 +3240,15 @@ def cmd_review(a) -> int:
                 argv += ["--" + field, getattr(a, field)]
         if a.prompt:
             argv += ["--prompt", a.prompt]
+        if getattr(a, "ack_uncertain", False):
+            argv += ["--ack-uncertain"]
         pid = _spawn_bg(h, argv, d / "review.log")
         print(json.dumps({"job": a.job, "review": "running", "pid": pid,
                           "file": str(d / "review.md"), "log": str(d / "review.log")},
                          ensure_ascii=False))
         return 0
     m = load_meta(d)
-    if m.get("state") in ("queued", "running") or job_alive(m.get("verification_pid")):
+    if m.get("state") in ("queued", "running") or m.get("verification_pid"):
         die("review requires a settled worker and completed gate")
     reviewed_round = len(m.get("rounds") or [])
     reviewed_workspace = workspace_evidence(m["cwd"], h, m.get("expect") or [])
@@ -3168,10 +3271,25 @@ def cmd_review(a) -> int:
             "   注意：若目录不是 git 仓库，就直接审查目录内文件与目标是否匹配，不要仅因为没有 .git 就判 FAIL。\n"
             "输出 Markdown，不超过 120 行。"
         )
+    log_dir = d / ("review-" + uuid.uuid4().hex[:8])
+    with (file_lock(queue_dir(h) / "queue.lock") if m.get("queue") else nullcontext()), file_lock(d / "job.lock"):
+        current = load_meta(d)
+        if len(current.get("rounds") or []) != reviewed_round or current.get("state") in ("queued", "running") or current.get("verification_pid"):
+            die("worker changed before review admission", 1)
+        pending = current.get("review_pending")
+        if (pending and job_alive(pending.get("pid"))) or queue_action_alive(d, current):
+            die("another review or completion action may still be active")
+        if pending and not getattr(a, "ack_uncertain", False):
+            die("previous review is uncertain; inspect its logs, then pass --ack-uncertain")
+        if m.get("queue"):
+            queue_check_capacity(h, a.job)
+        current["review_pending"] = {"pid": os.getpid(), "round": reviewed_round, "logs": str(log_dir), "started": now()}
+        save_meta(d, current)
     res = run_agent_capture(agent, m["cwd"], prompt, model=a.model, effort=a.effort,
                             provider=getattr(a, "provider", None) or (m.get("provider") if agent == "dsh" else None),
                             patch=getattr(a, "patch", None), h=h,
-                            log_dir=d / ("review-" + uuid.uuid4().hex[:8]), sandbox="read-only")
+                            log_dir=log_dir, sandbox="read-only",
+                            canceled=lambda: load_meta(d).get("state") == "canceled" or len(load_meta(d).get("rounds") or []) != reviewed_round)
     text = res["text"] or ""
     fail = re.search(r"VERDICT:\s*FAIL", text, re.I) is not None
     pass_ = re.search(r"VERDICT:\s*PASS", text, re.I) is not None
@@ -3188,9 +3306,13 @@ def cmd_review(a) -> int:
         current = load_meta(d)
         if len(current.get("rounds") or []) != reviewed_round or current.get("state") in ("queued", "running"):
             write_atomic(Path(res["logs"]) / "review.md", body)
+            if (current.get("review_pending") or {}).get("logs") == str(log_dir):
+                current.pop("review_pending", None)
+                save_meta(d, current)
             registry(h, "review_discarded", m, agent=agent, verdict="stale")
             die("worker round changed during review; old review was retained in its capture log", 1)
         write_atomic(d / "review.md", body)
+        current.pop("review_pending", None)
         current["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
                               "session": res["session"], "secs": res["secs"],
                               "round": reviewed_round, "workspace": reviewed_workspace, "logs": res["logs"]}
@@ -3287,6 +3409,9 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     if not (d / "meta.json").exists():
         return False
     m = load_meta(d)
+    if m.get("queue"):
+        registry(h, "pipeline_skip", m, reason="queue owns retry admission")
+        return False
     if m.get("state") in ("queued", "running", "canceled") or m.get("retired"):
         registry(h, "pipeline_skip", m, reason=f"{reason}: worker is active or canceled")
         return False
@@ -3321,7 +3446,7 @@ def _is_quota_error(m: dict) -> bool:
 
 def fallback_job(h: Path, d: Path, m: dict) -> bool:
     """codex 额度耗尽时自动用 qwen 额度重派（同一个任务书/gate/cwd）。"""
-    if m.get("fellback"):
+    if m.get("fellback") or m.get("queue"):
         return False
     job = m["job"]
     task = m.get("task") or ""
@@ -3577,6 +3702,8 @@ def cmd_prune(a) -> int:
     cutoff = time.time() - a.days * 86400
     gone = []
     _, _, unread = notice_stats(h)
+    records, _ = queue_records(h)
+    referenced = {dep for meta in records.values() for dep in (meta.get("queue") or {}).get("depends_on", [])}
     for d in (h / "jobs").iterdir():
         if not d.is_dir():
             continue
@@ -3584,7 +3711,7 @@ def cmd_prune(a) -> int:
         with file_lock(d / "job.lock"):
             meta = load_meta(d) if (d / "meta.json").exists() else {}
             if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
-                    job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")) or unread.get(meta.get("job")):
+                    meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or job_alive(meta.get("watcher_pid")) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
             if meta.get("state") == "canceled" or old_enough:
                 gone.append(meta.get("job") or d.name)
@@ -3596,6 +3723,546 @@ def cmd_prune(a) -> int:
                     shutil.rmtree(d)
     print(json.dumps({"pruned": gone, "dry_run": bool(a.dry_run)}, ensure_ascii=False))
     return 0
+
+
+# ---------------------------------------------------------------- 持久化任务池（复用 job，调度不复制 worker 状态机）
+
+QUEUE_DEFAULTS = {
+    "agent": None, "provider": None, "model": None, "effort": None, "sandbox": None,
+    "cwd": None, "owner": None, "target": None, "job": None, "patch": None,
+    "verify": None, "expect": [], "timeout": 0, "protect_tests": False,
+    "baseline": False, "snapshot": False, "scope": [], "strict_tests": False,
+    "allow_preexisting": False, "snapshot_max_mb": 100, "snapshot_max_files": 10000,
+    "isolate": None, "share_dependency": [], "priority": "P2", "depends_on": [],
+    "require_confirmation": False, "require_review": False, "integration_required": None, "max_attempts": 1,
+}
+QUEUE_ACTIVE = {"running", "verifying", "reviewing", "admitted", "uncertain", "settling", "canceling"}
+
+
+def queue_dir(h: Path) -> Path:
+    path = h / "queues"
+    path.mkdir(exist_ok=True)
+    (path / "imports").mkdir(exist_ok=True)
+    return path
+
+
+def queue_control(q: Path) -> dict:
+    path = q / "control.json"
+    value = json.loads(path.read_text("utf-8")) if path.exists() else {}
+    if not isinstance(value, dict) or type(value.get("max_active", 1)) is not int or not 1 <= value.get("max_active", 1) <= 32:
+        raise ValueError("invalid queue control; max_active must be 1..32")
+    return {"paused": False, "max_active": 1, **value}
+
+
+def queue_sequence(q: Path, count=1) -> int:
+    control = queue_control(q)
+    sequence = control.get("next_sequence", 1)
+    if type(sequence) is not int or sequence < 1:
+        raise ValueError("invalid queue sequence counter")
+    control["next_sequence"] = sequence + count
+    write_atomic(q / "control.json", json.dumps(control))
+    return sequence
+
+
+def queue_records(h: Path) -> tuple[dict, list]:
+    records, errors = {}, []
+    for d in (h / "jobs").iterdir():
+        if not d.is_dir() or not (d / "meta.json").exists():
+            continue
+        try:
+            meta = json.loads((d / "meta.json").read_text("utf-8"))
+            if not isinstance(meta, dict) or meta.get("job") != d.name:
+                raise ValueError("job identity mismatch")
+            records[d.name] = meta
+        except (OSError, ValueError) as error:
+            errors.append({"job": d.name, "error": str(error)})
+    return records, errors
+
+
+def queue_task(raw: dict, base: Path) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("each task must be an object")
+    raw = dict(raw)
+    for alias, canonical in (("id", "job"), ("deps", "depends_on")):
+        if alias in raw:
+            if canonical in raw:
+                raise ValueError(f"use either {alias} or {canonical}")
+            raw[canonical] = raw.pop(alias)
+    if set(raw) - (set(QUEUE_DEFAULTS) | {"task"}):
+        raise ValueError("unknown task fields: " + ", ".join(sorted(set(raw) - set(QUEUE_DEFAULTS) - {"task"})))
+    result = {**QUEUE_DEFAULTS, **raw}
+    for field in ("task", "job", "verify"):
+        if not isinstance(result.get(field), str) or not result[field].strip():
+            raise ValueError(f"queue tasks require nonempty {field}")
+    validate_job_id(result["job"])
+    if len(result["task"]) > 64000:
+        raise ValueError("task exceeds 64000 characters; reference a brief file instead")
+    for field in ("depends_on", "expect", "scope", "share_dependency"):
+        if not isinstance(result[field], list) or any(not isinstance(x, str) or not x for x in result[field]):
+            raise ValueError(f"{field} must be a list of nonempty strings")
+        result[field] = sorted(set(result[field]))
+    for dependency in result["depends_on"]:
+        validate_job_id(dependency)
+    if result["priority"] not in ("P0", "P1", "P2", "P3"):
+        raise ValueError("priority must be P0..P3")
+    for field in ("max_attempts", "snapshot_max_mb", "snapshot_max_files", "timeout"):
+        if type(result[field]) is not int or result[field] < (0 if field == "timeout" else 1):
+            raise ValueError(f"invalid {field}")
+    if result["max_attempts"] > 10:
+        raise ValueError("max_attempts must be 1..10")
+    for field in ("baseline", "snapshot", "protect_tests", "strict_tests", "allow_preexisting", "require_confirmation", "require_review"):
+        if type(result[field]) is not bool:
+            raise ValueError(f"{field} must be a boolean")
+    if result["integration_required"] is not None and type(result["integration_required"]) is not bool:
+        raise ValueError("integration_required must be a boolean")
+    if result["agent"] not in (None, "dsh", "codex", "claude", "opencode", "agy") or result["provider"] not in (None, *PROVIDERS):
+        raise ValueError("invalid agent/provider")
+    if result["isolate"] not in (None, "copy", "git"):
+        raise ValueError("invalid isolate mode")
+    if result["sandbox"] not in (None, "read-only", "workspace-write", "danger-full-access"):
+        raise ValueError("invalid sandbox")
+    for field in ("cwd", "owner", "target", "patch", "model", "effort", "sandbox"):
+        if result[field] is not None and not isinstance(result[field], str):
+            raise ValueError(f"{field} must be a string")
+    cwd = Path(result["cwd"] or base).expanduser()
+    cwd = (base / cwd).resolve() if not cwd.is_absolute() else cwd.resolve()
+    if not cwd.is_dir():
+        raise ValueError(f"cwd is not a directory: {cwd}")
+    result["cwd"] = str(cwd)
+    if result["patch"]:
+        patch = Path(result["patch"]).expanduser()
+        result["patch"] = str((base / patch).resolve() if not patch.is_absolute() else patch.resolve())
+        if not Path(result["patch"]).is_file():
+            raise ValueError("patch does not exist")
+    if result["isolate"] == "git" and Path(git_value(cwd, ["rev-parse", "--show-toplevel"])).resolve() != cwd:
+        raise ValueError("Git isolation requires a repository root")
+    if result["isolate"] == "git":
+        git_value(cwd, ["rev-parse", "HEAD"])
+    result["owner"] = result["owner"] or os.environ.get("DSH_SESSION_ID") or "main"
+    result["target"] = result["target"] or result["owner"]
+    result["integration_required"] = bool(result["isolate"]) if result["integration_required"] is None else result["integration_required"]
+    if result["allow_preexisting"] and not result["baseline"]:
+        raise ValueError("allow_preexisting requires baseline")
+    if result["strict_tests"]:
+        validate_test_command(result["verify"])
+    return result
+
+
+def queue_check_graph(records: dict, tasks: list) -> None:
+    graph = {name: (m.get("queue") or {}).get("depends_on", []) for name, m in records.items()}
+    graph.update({t["job"]: t["depends_on"] for t in tasks})
+    known = set(graph)
+    reverse = {name: [] for name in graph}
+    degree = {}
+    for name, dependencies in graph.items():
+        missing = set(dependencies) - known
+        if missing:
+            raise ValueError(f"{name}: unknown dependencies: {', '.join(sorted(missing))}")
+        degree[name] = len(dependencies)
+        for dependency in dependencies:
+            reverse[dependency].append(name)
+    ready = [name for name, n in degree.items() if n == 0]
+    visited = 0
+    while ready:
+        name = ready.pop()
+        visited += 1
+        for child in reverse[name]:
+            degree[child] -= 1
+            if degree[child] == 0:
+                ready.append(child)
+    if visited != len(graph):
+        raise ValueError("queue dependency graph contains a cycle")
+
+
+def queue_import(h: Path, batch: str, tasks: list, recover=False, source_fingerprint=None) -> dict:
+    validate_job_id(batch)
+    q = queue_dir(h)
+    path = q / "imports" / (batch + ".json")
+    fingerprint = source_fingerprint or hashlib.sha256(json.dumps(tasks, sort_keys=True).encode()).hexdigest()
+    with file_lock(q / "queue.lock"):
+        if path.exists():
+            record = json.loads(path.read_text("utf-8"))
+            if record["fingerprint"] != fingerprint:
+                raise ValueError("batch ID conflict: the task contract changed")
+            tasks = record["tasks"]  # 重放保留首次解析的 owner/cwd/defaults，不重新绑定当前会话。
+            if record["state"] == "ready":
+                return {"batch": batch, "jobs": [t["job"] for t in tasks], "replayed": True, "state": "ready"}
+            if not recover:
+                return {"batch": batch, "state": "uncertain", "jobs": [t["job"] for t in tasks]}
+            if record["config"] != file_digest(h / "config.json"):
+                raise ValueError("defaults changed during partial import; restore them before recovery")
+        else:
+            records, errors = queue_records(h)
+            if errors:
+                raise ValueError("cannot import while job metadata is corrupt: " + json.dumps(errors))
+            if len({t["job"] for t in tasks}) != len(tasks) or any((h / "jobs" / t["job"]).exists() for t in tasks):
+                raise ValueError("task IDs must be unique and must not already exist")
+            queue_check_graph(records, tasks)
+            with tempfile.TemporaryDirectory(prefix="sw-queue-validate-") as check_dir:
+                for task in tasks:
+                    execution_settings(h, Path(check_dir), argparse.Namespace(**task), task["task"])
+            record = {"v": 1, "state": "preparing", "created": now(), "fingerprint": fingerprint,
+                      "config": file_digest(h / "config.json"), "tasks": tasks,
+                      "sequence_base": queue_sequence(q, len(tasks)), "source_fingerprint": source_fingerprint}
+            write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2))
+        if "sequence_base" not in record:
+            record["sequence_base"] = queue_sequence(q, len(tasks))
+            write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2))
+        for index, task in enumerate(tasks):
+            d = h / "jobs" / task["job"]
+            contract = hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
+            if d.exists():
+                meta = load_json(d / "meta.json") or {}
+                if (meta.get("queue") or {}).get("contract") != contract or meta["queue"].get("batch") != batch:
+                    raise ValueError(f"uncertain import directory requires inspection: {d.name}")
+                # The initial metadata write can survive a crash before its
+                # brief/gate files. Reconstruct only an unstarted import from
+                # the durable contract, without launching or resetting it.
+                if not meta.get("rounds") and meta.get("state") == "queued" and meta["queue"].get("admission") == "pending":
+                    for filename, value in (("task.md", task["task"]), ("verify.txt", task["verify"])):
+                        target = d / filename
+                        if not target.exists():
+                            write_atomic(target, value + "\n")
+                continue
+            args = argparse.Namespace(**task, exclusive=True, mode="queue")
+            args.queue_record = {"batch": batch, "contract": contract, "admission": "pending", "attempts": 0,
+                                 "sequence": record["sequence_base"] + index,
+                                 **{k: task[k] for k in ("priority", "depends_on", "require_confirmation", "require_review", "integration_required", "max_attempts")}}
+            _prepare_job(args, h)
+        record.update(state="ready", ready=now())
+        write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2))
+        registry(h, "queue_import", {}, batch=batch, jobs=[t["job"] for t in tasks])
+        return {"batch": batch, "jobs": [t["job"] for t in tasks], "state": "ready"}
+
+
+def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
+    queue = meta.get("queue") or {}
+    if meta.get("state") != "verified" or (meta.get("verdict") or {}).get("verdict") != "pass":
+        return "blocked_failure", "dependency has not passed its gate"
+    if meta.get("verification_pid") and not job_alive(meta["verification_pid"]):
+        return "blocked_uncertain", "verification outcome requires inspection"
+    if meta.get("review_pending"):
+        return "awaiting_review", "review has not committed a conclusion"
+    if job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")):
+        return "waiting", "dependency is still settling"
+    review = (meta.get("review") or {}).get("verdict")
+    if review in ("fail", "error"):
+        return "blocked_failure", "review failed"
+    if queue.get("require_review") and review != "pass":
+        return "awaiting_review", "passing review required"
+    if queue.get("require_confirmation") and (meta.get("confirmation") or {}).get("round") != len(meta.get("rounds") or []):
+        return "awaiting_confirmation", "explicit confirmation required"
+    if queue.get("integration_required"):
+        record = load_json(h / "jobs" / meta["job"] / "integration.json") or {}
+        if record.get("state") != "verified" or record.get("round") != len(meta.get("rounds") or []) or record.get("workspace") != (meta.get("verdict") or {}).get("workspace"):
+            return "awaiting_integration", "apply --apply --verify-origin required"
+    return "complete", ""
+
+
+def queue_action_alive(d: Path, meta: dict) -> bool:
+    paths = [d / "baseline-gate" / "process.json", d / "verify-logs" / "process.json"]
+    logs = (meta.get("review_pending") or {}).get("logs")
+    if logs:
+        path = Path(logs)
+        if path.parent != d or not path.name.startswith("review-"):
+            return True  # 无法安全解释的恢复路径，保守阻止新的副作用。
+        paths.append(path / "execution.json")
+    for path in paths:
+        process = load_json(path) or {}
+        if process.get("state") == "running" and job_alive(process.get("pid")):
+            expected = process.get("process_started")
+            if not expected or process_started(process["pid"]) == expected:
+                return True
+    return False
+
+
+def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
+    queue = meta["queue"]
+    if meta.get("verification_pid") and not job_alive(meta["verification_pid"]):
+        return "uncertain", "verification supervisor disappeared; inspect process.json before retrying"
+    if meta.get("review_pending"):
+        if job_alive(meta["review_pending"].get("pid")):
+            return "reviewing", ""
+        return "uncertain", "review supervisor disappeared; inspect execution.json before retrying"
+    if meta.get("state") == "running":
+        return ("running", "") if any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")) else ("uncertain", "running record lost its worker and watcher")
+    if job_alive(meta.get("verification_pid")):
+        return "verifying", ""
+    if meta.get("state") == "canceled":
+        if queue.get("admission") == "uncertain":
+            return "uncertain", "cancellation did not prove the admitted operation stopped"
+        return ("canceling", "waiting for process cleanup") if any(job_alive(meta.get(key)) for key in (
+            "pid", "watcher_pid", "launcher_pid", "verification_pid")) else ("canceled", "")
+    if meta.get("state") in ("settled", "verified"):
+        if job_alive(meta.get("watcher_pid")) or job_alive(meta.get("launcher_pid")):
+            return "settling", ""
+        if meta.get("state") != "verified" or (meta.get("verdict") or {}).get("verdict") != "pass":
+            return "failed", "worker or gate failed"
+        if (meta.get("review") or {}).get("verdict") in ("fail", "error"):
+            return "failed", "review failed"
+        return queue_gate(h, meta)
+    if queue["admission"] != "pending":
+        if job_alive(meta.get("watcher_pid")) or job_alive(meta.get("launcher_pid")):
+            return "admitted", "waiting for worker activation"
+        return "uncertain", "admission persisted; process outcome is unknown, no automatic resubmission"
+    batch = queue.get("batch", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", batch):
+        return "import_uncertain", "invalid batch identity"
+    journal = load_json(queue_dir(h) / "imports" / (batch + ".json")) or {}
+    if journal.get("state") != "ready":
+        return "import_pending", "batch import has not committed"
+    if meta.get("retired"):
+        return "retired", "unretire before admission"
+    for dependency in queue["depends_on"]:
+        other = records.get(dependency)
+        if other is None:
+            return "blocked_missing", "missing dependency: " + dependency
+        state = other.get("state")
+        if state in ("queued", "running") or job_alive(other.get("watcher_pid")) or job_alive(other.get("verification_pid")):
+            return "waiting", "dependency pending: " + dependency
+        gate, reason = queue_gate(h, other)
+        if gate != "complete":
+            return gate, dependency + ": " + reason
+    return "ready", ""
+
+
+def queue_requeue(h: Path, d: Path, meta: dict, message=None, session_id=None) -> None:
+    meta.update(state="queued", outcome=None, verdict=None, review=None, result=None,
+                confirmation=None, settled=None, started=None, pid=None, pgid=None,
+                watcher_pid=None, launcher_pid=None, verification_pid=None, review_pending=None,
+                process_started=None, archived=False)
+    if message:
+        meta["task"] = message
+    if session_id:
+        meta["session_id"] = session_id
+    meta["queue"]["admission"] = "pending"
+    meta["queue"]["sequence"] = queue_sequence(queue_dir(h))
+    save_meta(d, meta)
+    registry(h, "queue_requeue", meta)
+
+
+def queue_check_capacity(h: Path, job: str) -> None:
+    """调用者持有 queue.lock；手工复验/审查也不能绕过已管理任务的容量。"""
+    records, errors = queue_records(h)
+    if errors:
+        raise ValueError("repair corrupt metadata before admitting completion actions")
+    states = {name: queue_state(h, meta, records)[0] for name, meta in records.items() if meta.get("queue")}
+    if states.get(job) in QUEUE_ACTIVE:
+        return
+    if sum(state in QUEUE_ACTIVE for state in states.values()) >= queue_control(queue_dir(h))["max_active"]:
+        raise ValueError("queue capacity is full; retry this completion action after a slot is free")
+
+
+def queue_retry(h: Path, job: str, message=None, ack_uncertain=False, session_id=None) -> int:
+    q = queue_dir(h)
+    with file_lock(q / "queue.lock"), file_lock(job_dir(h, job) / "job.lock"):
+        d = job_dir(h, job)
+        meta = load_meta(d)
+        if not meta.get("queue"):
+            die("job is not queue-managed")
+        if meta.get("retired"):
+            die("job is retired")
+        if meta.get("isolation") and (d / "integration.json").exists():
+            die("an integrated delivery requires a new task; recover/undo uncertain integration first")
+        if any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid", "verification_pid")):
+            die("worker or watcher may still be active; inspect it before retrying")
+        if queue_action_alive(d, meta):
+            die("a recorded gate/review process may still be active; stop it before retrying")
+        records, errors = queue_records(h)
+        if errors:
+            die("repair corrupt metadata before retrying")
+        state, _ = queue_state(h, meta, records)
+        if meta.get("state") == "queued" and meta["queue"]["admission"] == "pending":
+            die("task is already pending")
+        uncertain = state == "uncertain" or meta["queue"]["admission"] == "uncertain"
+        if uncertain and not ack_uncertain:
+            die("inspect the uncertain job, then explicitly pass --ack-uncertain; it may have executed")
+        if meta.get("rounds") and ((meta.get("snapshot") and not (d / "snapshot.json").exists()) or
+                                  (meta.get("protect_tests") and not (d / "test-baseline.json").exists())):
+            die("opening evidence is incomplete; use a new job after inspection")
+        queue_requeue(h, d, meta, message, session_id)
+    print(json.dumps({"job": job, "state": "pending", "queued": True}))
+    return 0
+
+
+def queue_tick(h: Path) -> dict:
+    q = queue_dir(h)
+    started = []
+    with file_lock(q / "queue.lock"):
+        control = queue_control(q)
+        records, errors = queue_records(h)
+        if errors or control["paused"]:
+            return {"started": [], "paused": control["paused"], "errors": errors}
+        for job, meta in records.items():
+            if not meta.get("queue"):
+                continue
+            state, _ = queue_state(h, meta, records)
+            if state == "failed" and not meta.get("retired") and meta["queue"]["attempts"] < meta["queue"]["max_attempts"]:
+                d = h / "jobs" / job
+                if (meta.get("snapshot") and not (d / "snapshot.json").exists()) or (meta.get("protect_tests") and not (d / "test-baseline.json").exists()):
+                    continue
+                with file_lock(h / "jobs" / job / "job.lock"):
+                    current = load_meta(h / "jobs" / job)
+                    if current.get("state") in ("settled", "verified") and not job_alive(current.get("watcher_pid")):
+                        receipt = load_json(d / "verdict.json") or {}
+                        original = (d / "task.md").read_text("utf-8").strip()
+                        feedback = {key: receipt.get(key) for key in ("cmd", "exit", "stderr_tail", "artifacts", "test_audit", "changes", "baseline_comparison")}
+                        feedback["worker_outcome"] = current.get("outcome")
+                        feedback["worker_result"] = (current.get("result") or {}).get("preview")
+                        review_file = d / "review.md"
+                        if (current.get("review") or {}).get("verdict") in ("fail", "error") and review_file.exists():
+                            feedback["review"] = review_file.read_text("utf-8", errors="replace")[-4000:]
+                        message = (original + "\n\n上一轮验收反馈：\n"
+                                   + f"完整证据：{d / 'verdict.json'}；{d / 'review.md'}\n"
+                                   + json.dumps(feedback, ensure_ascii=False)[-12000:])
+                        queue_requeue(h, h / "jobs" / job, current, message)
+                        records[job] = current
+        states = {job: queue_state(h, m, records) for job, m in records.items() if m.get("queue")}
+        active = sum(state in QUEUE_ACTIVE for state, _ in states.values())
+        candidates = sorted((m for job, m in records.items() if states.get(job, (None,))[0] == "ready"),
+                            key=lambda m: (m["queue"]["priority"], m["queue"].get("sequence", 0), m["created"], m["job"]))
+        for meta in candidates[:max(0, control["max_active"] - active)]:
+            d = h / "jobs" / meta["job"]
+            with file_lock(d / "job.lock"):
+                meta = load_meta(d)
+                latest, broken = queue_records(h)
+                if broken or queue_state(h, meta, latest)[0] != "ready":
+                    continue
+                meta["queue"].update(admission="admitted", admitted_at=now(), attempts=meta["queue"]["attempts"] + 1,
+                                     admitted_round=len(meta.get("rounds") or []) + 1)
+                save_meta(d, meta)  # 写前准入：之后的异常不得自动重试这次启动。
+                registry(h, "queue_admitted", meta)
+                try:
+                    spawn_round(argparse.Namespace(session_id=None), h, d, meta, meta["task"], "queue", _locked=True)
+                except OSError as error:
+                    meta["queue"].update(admission="uncertain", launch_error=str(error))
+                    save_meta(d, meta)
+                    registry(h, "queue_uncertain", meta, error=str(error))
+                started.append(meta["job"])
+        return {"started": started, "paused": False, "max_active": control["max_active"], "errors": []}
+
+
+def queue_status(h: Path, owner=None) -> dict:
+    q = queue_dir(h)
+    with file_lock(q / "queue.lock"):
+        control = queue_control(q)
+        records, errors = queue_records(h)
+        tasks = []
+        for job, meta in records.items():
+            if not meta.get("queue") or (owner and meta.get("owner") != owner):
+                continue
+            state, reason = queue_state(h, meta, records)
+            tasks.append({"job": job, "task": meta["task"], "owner": meta.get("owner"),
+                          "cwd": meta["cwd"], "verify": meta.get("verify_cmd"),
+                          "priority": meta["queue"]["priority"], "depends_on": meta["queue"]["depends_on"],
+                          "sequence": meta["queue"].get("sequence", 0),
+                          "attempts": meta["queue"]["attempts"], "state": state, "reason": reason})
+        tasks.sort(key=lambda m: (m["priority"], m["sequence"], m["job"]))
+        runner = control.get("runner") or {}
+        running = bool(runner.get("started") and job_alive(runner.get("pid")) and process_started(runner.get("pid")) == runner["started"])
+        return {"paused": control["paused"], "max_active": control["max_active"], "errors": errors,
+                "scheduler": {"pid": runner.get("pid"), "running": running},
+                "tasks": tasks, "counts": {state: sum(t["state"] == state for t in tasks) for state in {t["state"] for t in tasks}}}
+
+
+def cmd_queue(a) -> int:
+    h = home(a)
+    q = queue_dir(h)
+    if a.action == "add":
+        raw = {key: getattr(a, key, value) if getattr(a, key, value) is not None or not isinstance(value, list) else []
+               for key, value in QUEUE_DEFAULTS.items()}
+        raw.update(task=a.value, job=a.job or new_job_id())
+        task = queue_task(raw, Path.cwd())
+        result = queue_import(h, "add-" + hashlib.sha256(task["job"].encode()).hexdigest()[:24], [task])
+    elif a.action in ("import", "recover-import"):
+        if a.action == "recover-import":
+            validate_job_id(a.value or "")
+            record = json.loads((q / "imports" / (a.value + ".json")).read_text("utf-8"))
+            result = queue_import(h, a.value, record["tasks"], recover=True, source_fingerprint=record.get("source_fingerprint"))
+        else:
+            if not a.file:
+                die("queue import requires --file")
+            path = Path(a.file).expanduser().resolve()
+            if path.stat().st_size > 1024 * 1024:
+                die("import contract exceeds 1 MiB")
+            document = json.loads(path.read_text("utf-8"))
+            if not isinstance(document, dict) or set(document) - {"id", "defaults", "tasks"}:
+                die("import requires {id, defaults?, tasks}")
+            items = document.get("tasks")
+            defaults = document.get("defaults") or {}
+            if not isinstance(defaults, dict) or not isinstance(items, list) or not 1 <= len(items) <= 100 or any(not isinstance(item, dict) for item in items):
+                die("import requires 1..100 task objects")
+            tasks = [queue_task({**defaults, **item}, path.parent) for item in items]
+            fingerprint = hashlib.sha256(json.dumps({"contract": document, "base": str(path.parent)}, sort_keys=True).encode()).hexdigest()
+            result = queue_import(h, document.get("id") or "", tasks, source_fingerprint=fingerprint)
+    elif a.action == "tick":
+        if a.max_active is not None:
+            if not 1 <= a.max_active <= 32:
+                die("max-active must be 1..32")
+            with file_lock(q / "queue.lock"):
+                control = queue_control(q)
+                control["max_active"] = a.max_active
+                write_atomic(q / "control.json", json.dumps(control))
+        result = queue_tick(h)
+    elif a.action == "retry":
+        return queue_retry(h, a.value or "", a.message, a.ack_uncertain)
+    elif a.action in ("start", "stop"):
+        with file_lock(q / "queue.lock"):
+            control = queue_control(q)
+            control["paused"] = a.action == "stop"
+            if a.max_active is not None:
+                if not 1 <= a.max_active <= 32:
+                    die("max-active must be 1..32")
+                control["max_active"] = a.max_active
+            runner = control.get("runner") or {}
+            alive = bool(runner.get("started") and job_alive(runner.get("pid")) and process_started(runner.get("pid")) == runner["started"])
+            if a.action == "stop":
+                control["runner"] = None
+            write_atomic(q / "control.json", json.dumps(control))
+            if a.action == "stop" and alive:
+                try:
+                    os.kill(runner["pid"], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            if a.action == "start" and not alive:
+                with (q / "scheduler.log").open("a") as log:
+                    env = launch_env()
+                    env["SW_HOME"] = str(h)
+                    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_queue_loop"],
+                                            cwd=str(h), env=env, stdout=log, stderr=log,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+                control["runner"] = {"pid": proc.pid, "started": process_started(proc.pid)}
+                write_atomic(q / "control.json", json.dumps(control))
+            result = {"paused": control["paused"], "max_active": control["max_active"], "runner": control.get("runner")}
+    else:
+        result = queue_status(h, a.owner)
+        if a.action == "export":
+            path = Path(a.out).expanduser() if a.out else q / "backlog.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lines = ["# Worker task backlog", "", "Generated read-only view; edit/import JSON contracts or use sw queue commands.", ""]
+            for task in result["tasks"]:
+                lines += [f"## {task['job']} · {task['priority']} · {task['state']}", "",
+                          "Dependencies: " + (", ".join(task["depends_on"]) or "none"), "",
+                          task["task"], "", "Gate: " + (task["verify"] or "none"), "", task["reason"], ""]
+            write_atomic(path, "\n".join(lines))
+            result = {"file": str(path), "tasks": len(result["tasks"])}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 3 if result.get("state") == "uncertain" else 1 if result.get("errors") else 0
+
+
+def cmd_queue_loop(a) -> int:
+    h = home(a)
+    q = queue_dir(h)
+    while True:
+        try:
+            with file_lock(q / "queue.lock"):
+                control = queue_control(q)
+                if (control.get("runner") or {}).get("pid") != os.getpid() or control["paused"]:
+                    return 0
+            queue_tick(h)
+        except Exception as error:
+            append_jsonl(q / "scheduler-errors.jsonl", {"ts": now(), "error": repr(error)})
+        time.sleep(0.5)
 
 
 # ---------------------------------------------------------------- doctor
@@ -3662,6 +4329,10 @@ def request_command(a) -> int:
     request_id = getattr(a, "request_id", None)
     if not request_id:
         return a.func(a)
+    if a.func == cmd_queue and a.action not in ("add", "retry"):
+        die("--request-id is supported by queue add/retry; imports use their durable batch ID")
+    if a.func == cmd_queue and a.action == "retry":
+        a.job = a.value
     if not 1 <= len(request_id) <= 128:
         die("request ID must contain 1..128 characters")
     h = home(a)
@@ -3753,7 +4424,7 @@ def cmd_admin(a) -> int:
         meta = load_meta(d)
         key = {"pin": "pinned", "unpin": "pinned", "archive": "archived",
                "unarchive": "archived", "retire": "retired", "unretire": "retired"}[a.action]
-        if key in {"archived", "retired"} and (meta.get("state") in ("queued", "running") or job_alive(meta.get("verification_pid"))):
+        if key in {"archived", "retired"} and (meta.get("state") in ("queued", "running") or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid"))):
             die("archive / retire require a terminal job")
         meta[key] = not a.action.startswith("un")
         save_meta(d, meta)
@@ -3768,8 +4439,10 @@ def cmd_confirm(a) -> int:
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
         receipt = load_json(d / "verdict.json") or {}
-        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
+        if meta.get("state") != "verified" or job_alive(meta.get("verification_pid")) or job_alive(meta.get("watcher_pid")) or meta.get("review_pending") or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
             die("confirmation requires passing verification and no failed review")
+        if (meta.get("queue") or {}).get("require_review") and (meta.get("review") or {}).get("verdict") != "pass":
+            die("queue contract requires passing review before confirmation")
         if receipt.get("verdict") != "pass" or receipt.get("expect") != (meta.get("expect") or []) or receipt.get("workspace") != workspace_evidence(meta["cwd"], h, meta.get("expect") or []) or receipt.get("cmd") != meta.get("verify_cmd"):
             die("verification receipt is stale; rerun verify before confirming")
         meta["confirmation"] = {"at": now(), "note": a.note,
@@ -3836,6 +4509,41 @@ def main(argv: list[str]) -> int:
         sp.add_argument("--strict-tests", action="store_true", help="拒绝复合 shell 测试命令和缩小测试范围的参数")
         sp.add_argument("--exclusive", action="store_true", help="同 SW_HOME、同 cwd 任务串行，包含基线和 gate")
         sp.add_argument("--request-id", default=None, help="持久化请求去重；不确定的重试返回原 job，不再次执行")
+
+    sp = add("queue", cmd_queue, "持久化任务池：优先级 / 依赖 / 并发 / 明确重试，默认串行")
+    sp.add_argument("action", choices=["add", "import", "recover-import", "status", "tick", "start", "stop", "retry", "export"])
+    sp.add_argument("value", nargs="?", default=None, help="add 的任务文本、retry 的 job 或 recover-import 的批次 ID")
+    sp.add_argument("--file", default=None)
+    sp.add_argument("--out", default=None)
+    sp.add_argument("--max-active", type=positive, default=None)
+    sp.add_argument("--priority", choices=["P0", "P1", "P2", "P3"], default="P2")
+    sp.add_argument("--depends-on", action="append", default=[])
+    sp.add_argument("--require-confirmation", action="store_true")
+    sp.add_argument("--require-review", action="store_true")
+    integration = sp.add_mutually_exclusive_group()
+    integration.add_argument("--require-integration", dest="integration_required", action="store_true")
+    integration.add_argument("--delivery-only", dest="integration_required", action="store_false")
+    sp.set_defaults(integration_required=None)
+    sp.add_argument("--max-attempts", type=positive, default=1)
+    sp.add_argument("--message", default=None)
+    sp.add_argument("--ack-uncertain", action="store_true")
+    sp.add_argument("--job", default=None)
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--target", default=None)
+    sp.add_argument("--agent", choices=["dsh", "codex", "claude", "opencode", "agy"], default=None)
+    sp.add_argument("--provider", choices=list(PROVIDERS), default=None)
+    sp.add_argument("--model", default=None)
+    sp.add_argument("--effort", default=None)
+    sp.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"], default=None)
+    sp.add_argument("--patch", default=None)
+    sp.add_argument("--verify", default=None)
+    sp.add_argument("--expect", action="append", default=[])
+    sp.add_argument("--protect-tests", action="store_true")
+    sp.add_argument("--timeout", type=int, default=0)
+    work_options(sp)
+
+    add("_queue_loop", cmd_queue_loop, "(内部) 队列调度循环")
 
     sp = add("dispatch", cmd_dispatch, "派发一个 worker（后台 dsh headless 进程 + Registry 登记）")
     sp.add_argument("task", help="worker 任务文本")
@@ -3916,6 +4624,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--target", default=None)
 
     sp = add("continue", cmd_continue, "用 Worker session ID 续跑（验收失败补救）")
+    sp.add_argument("--ack-uncertain", action="store_true", help="队列任务结果不确定时，检查证据后明确认可重试")
     sp.add_argument("--request-id", default=None)
     sp.add_argument("job")
     sp.add_argument("message")
@@ -3996,6 +4705,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--json", action="store_true")
 
     sp = add("review", cmd_review, "只读审查某个 job 的改动（默认 dsh）")
+    sp.add_argument("--ack-uncertain", action="store_true", help="检查旧审查进程与日志后，明确认可重新审查")
     sp.add_argument("job")
     sp.add_argument("--agent", choices=["codex", "claude", "dsh", "opencode", "agy"], default="dsh")
     sp.add_argument("--model", default=None)
