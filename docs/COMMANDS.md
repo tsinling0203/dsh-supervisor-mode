@@ -289,8 +289,10 @@ sw run "<任务>" --effort high                               # 只调档位（d
 |---|---|
 | `sw serve [--port 8766] [--no-keepalive]` | 核实就绪后返回；`/health.json` 只读，其他读请求默认保活 patrol/agent |
 | `sw serve --stop [--instance ID]` | 核对归属、PID 启动标识与健康响应后停止；[生命周期说明](host-lifecycle.md) |
-| `sw patrol start\|stop\|status\|tick` | 定时对账：进程死→reap、10 分钟无事件→告警、空闲 1h 自退 |
-| `sw agent start\|stop\|status\|tick` | 事件消费者：settle→review→continue、额度耗尽→换 qwen 重派 |
+| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | 对账、停滞告警、连续空闲 1h 自退；已验证的旧版本须显式 restart |
+| `sw agent start\|restart\|stop\|status\|tick [--instance ID]` | 事件消费与可选续跑；停止核对实例 / 启动标识 / 存活响应，restart 保留游标 |
+
+`status` 包含实际 `record.options`、`version_current` 与不确定性 `reason`。自动保活不替换旧版本，结果见 `serve.keepalive.json`；详细[归属与升级语义](host-lifecycle.md)。
 
 pipeline 规则（`sw config set pipeline.*`）：
 

@@ -45,8 +45,35 @@ A legacy PID file without verifiable ownership is not automatically stopped or o
 
 Logs live at `SW_HOME/serve.log`. HTTP binds only to loopback and existing data endpoints have no authentication. Health identity coordinates versions and instances; it is not access control.
 
+## Independent agent / patrol ownership and upgrades
+
+Both daemons verify instance ID, process start identity, CLI digest and readiness. `agent.daemon.json` / `patrol.daemon.json` are ownership records; PID files are compatibility copies. A lifetime `.owner.lock` prevents duplicate loops; `.start.lock` serializes start/stop operations, including concurrent panel keepalive and CLI requests.
+
+Each process exposes read-only identity on a random loopback port recorded in its file. It has no dispatch/cancel API. Stop requires matching records, process identity, owner lease and live response, then signals only that PID with TERM. Unconfirmed exit returns `stopping` / exit 1 without launching a replacement. Failed probes never establish death or justify business redispatch.
+
+```bash
+sw agent status
+sw patrol status
+sw agent restart --instance <instance-from-status>
+sw patrol restart --instance <instance-from-status>
+sw agent stop --instance <instance>
+sw patrol stop --instance <instance>
+```
+
+Automatic keepalive only borrows the same CLI version. `start` refuses silent replacement of a verified old version; explicit `restart` stops it before starting current code and preserves the event cursor. Agent restart retains its interval unless specified. An explicit start interval change safely replaces a verified same-version daemon. Patrol uses persisted configuration and saves explicit interval/stall settings.
+
+Initial agent startup sets EOF before publishing readiness; subsequent starts retain the cursor and consume downtime events. Patrol measures a continuous idle hour using elapsed monotonic time before exiting and cleaning its records. Status reads at most the last 64 KiB of logs.
+
+Unknown legacy PIDs, reused PIDs, damaged records, unknown start identities and mismatched responses refuse signaling. A proven reused PID with a free owner lease allows stale-record replacement on the next start without signaling that process. Legacy PID-only migration still requires inspecting and stopping the original instance.
+
+Panel keepalive outcomes, including version/identity failures, are persisted in `serve.keepalive.json`. If patrol maintenance fails after dispatch has already launched a worker, `patrol_error` is returned alongside the original job; monitoring failure does not invite duplicate execution. Configuration writes are locked and atomic; malformed configuration is not overwritten.
+
 ## Evidence and limits
 
 `scripts/test-host.mjs` exercises real temporary Node/Python children for concurrent installs, byte/mode repair, damaged snapshots, startup failures, borrowing, shared replacement, crash recovery and disposal. `scripts/test-service.py` covers CLI readiness, ownership, uncertain PIDs and root selection. Neither restarts the user's DSH nor hot-applies presets.
+
+`scripts/test-daemons.py` covers concurrent starts, explicit old-version replacement, cursor retention, crash recovery, reused PIDs, wrong instances/health, concurrent configuration, patrol time and post-dispatch maintenance failure. A further native ali DSF task restarted its agent while running, then disposed the Host. It completed in one verified round with a passing gate and one completion notice. Independent agent/patrol processes survived disposal and were then stopped through verified ownership.
+
+The same native records were subsequently used to start an older agent from the earlier runtime snapshot. Current CLI refused automatic reuse, then explicitly upgraded the matching instance while retaining its custom 0.2-second interval and cursor. The original verification receipt remained current, with one worker round and one completion notice.
 
 On 2026-12-02 a native ali DSF check used a temporary Host context with real Node/Python/DSH processes. After readiness, it started a worker and disposed the Host while that worker was running. HTTP stopped, while the worker delivered `host-worker.txt=ok` with exit 0 and first-round verified/gate pass. Actual DSH plugin activation/disposal and panel behavior still require final host integration; temporary-context tests do not replace that evidence.

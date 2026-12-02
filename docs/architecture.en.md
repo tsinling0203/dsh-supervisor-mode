@@ -82,6 +82,8 @@ sequenceDiagram
 │   ├── verdict.json      gate evidence
 │   └── review.md         review verdict
 ├── notices/              index.sqlite3 · store.json · legacy/ · backups/ (old JSONL imports automatically)
+├── agent.daemon.json / patrol.daemon.json   instance / process start / code digest / identity port / options
+├── serve.json / serve.keepalive.json       HTTP ownership / independent daemon maintenance results
 ├── plans/<ts>-plan.md    plans
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```
@@ -100,6 +102,8 @@ agent  ─► gate fail   → continue once
 Guards learned the hard way: the event consumer starts at the end of `registry.jsonl`
 (never replays history), only handles events younger than 15 minutes with a settled state,
 and `sw plan` / `sw review` default to `--bg` so they never block the conversation.
+
+HTTP and independent daemons have separate lifetime leases and verified instance identities. Host disposal preserves agent/patrol and workers. Unknown identities block replacement; old code requires explicit restart. See [Host lifecycle](host-lifecycle.en.md).
 
 After compression, registry is the active tail; the agent and event API use stable logical byte cursors across segments. Maintenance journals switches before replacing active data and protects consumer positions, retained jobs and unread notices. Dependency admission and activation recheck current file, review and origin receipts. See the [maintenance guide](history.en.md).
 

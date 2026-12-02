@@ -68,14 +68,16 @@ sw agent status
 - settled 时照旧写完工通知；
 - 连续 **1 小时**没有任何在跑的 job → 巡检进程自己退出，下次 dispatch 再拉起（不留僵尸）。
 
-`patrol.jsonl` 记录每次 tick，`patrol.pid` 记录进程，`sw patrol stop` 可手动停。
+`patrol.jsonl` 记录每次 tick。`agent.daemon.json` / `patrol.daemon.json` 记录实例、启动标识、代码摘要与实际参数；旧 `.pid` 仅兼容副本。`status` 为 unknown / stale 时不能按 PID 直接 kill 或宣称已停止。核实旧版本后用 `restart --instance <ID>`，保留 agent 消费位置；初次启动仍定位末尾。
 
-调间隔（写进 `config.json` 的 `patrol` 段，之后 dispatch 自动沿用，已在跑会自动重启）：
+调间隔（写进 `config.json` 的 `patrol` 段，之后 dispatch 自动沿用；已验证的同版本进程安全重启，旧版本需显式 restart）：
 
 ```bash
 sw patrol start --interval 300 --stall 900    # 5 分钟采样 / 15 分钟判卡
 sw patrol start --interval 120 --stall 600    # 默认：2 分钟 / 10 分钟
 ```
+
+面板保活错误见 `serve.keepalive.json`。`dispatch` 返回 `patrol_error` 时 worker 已启动：跟踪原 job 并处理巡检故障，不重复派发。插件停用只关闭自身 HTTP 服务，独立 agent / patrol 和 worker 继续运行。
 
 判卡阈值不要压到 5 分钟以内：实测单步可到 116 秒，`npm install`/构建/截图这类单条命令常跑 3–5 分钟，
 阈值太紧会把正常长命令误报成 stalled。采样间隔越长，`progress.jsonl` 行数与磁盘写越少，告警发现延迟最多一个间隔。

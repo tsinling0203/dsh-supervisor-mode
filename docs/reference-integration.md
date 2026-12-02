@@ -31,7 +31,7 @@
 | 任务度量 | 已集成基础统计 | `metrics` 给出验收覆盖率、通过率、首轮通过任务数和耗时样本；不采集费用，缺失 Token 保持 null |
 | 原生会话续跑 | 已有 | 继续沿用各 CLI 支持的 session/thread；不伪造进程接管或 ACP 支持 |
 | 取消、超时、PID 身份检查 | 已集成并扩展 | worker 和 gate 的独立进程组；TERM 后 KILL；旧任务兼容 PID 终止；Windows 尚未实测 |
-| Host 资产与服务归属 | 核心已集成 | 内容校验、原子安装、不可变服务快照；真实子进程与生命周期管道、兼容服务借用、共享补位及健康 / PID 核验；停用不取消 worker。见[指南](host-lifecycle.md)，真实 DSH 插件启停仍需宿主联调 |
+| Host 资产与服务归属 | 核心已集成 | 内容校验、原子安装、不可变服务快照；真实子进程 / 生命周期管道、兼容借用与共享补位；独立 agent / patrol 也核验实例 / 版本 / 存活响应，单所有者、显式升级保留游标和参数。停用不取消 worker；见[指南](host-lifecycle.md)，真实 DSH 插件启停仍需宿主联调 |
 | 优先级任务池与依赖 DAG | 核心已集成 | `queue add/import/start/stop/retry/export`：P0–P3、同级 FIFO、容量准入、失败依赖阻断、审查/确认/集成门；JSON 事实来源与只读 Markdown，批次日志和不确定性恢复见[指南](queue.md) |
 | 每轮结构化结果与外部长作业 | 核心已集成 | `result get/submit` 与 `jobs attach/status`；报告不可覆盖真实进程证据，按轮保留 gate / 审查；有界本地读取、PID 身份与未知 / stale / 产物检查；必需关联阻断完成门且不自动重派，见[指南](results.md) |
 

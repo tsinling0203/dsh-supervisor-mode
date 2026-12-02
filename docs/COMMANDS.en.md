@@ -248,8 +248,10 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 |---|---|
 | `sw serve [--port 8766] [--no-keepalive]` | returns after verified readiness; health is read-only, other reads keep patrol/agent alive by default |
 | `sw serve --stop [--instance ID]` | verifies ownership, PID start and health before signaling; [lifecycle](host-lifecycle.en.md) |
-| `sw patrol start\|stop\|status\|tick` | reconciliation: reap / stall / idle exit |
-| `sw agent start\|stop\|status\|tick` | event consumer: settle→review→continue, quota fallback |
+| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | reconciliation, stall alerts and elapsed idle-hour exit; explicit restart for old code |
+| `sw agent start\|restart\|stop\|status\|tick [--instance ID]` | event consumer; verified instance/start/health before stop; restart preserves cursor |
+
+Status includes actual `record.options`, `version_current` and uncertainty `reason`. Keepalive does not replace old code; outcomes live in `serve.keepalive.json`. See [ownership and upgrades](host-lifecycle.en.md).
 
 Pipeline keys (`sw config set pipeline.*`): `autoReview` (false), `reviewAgent` (dsh),
 `autoContinueOnVerifyFail` (1), `autoContinueOnReviewFail` (1), `autoContinueOnStall` (0), `maxRounds` (3).

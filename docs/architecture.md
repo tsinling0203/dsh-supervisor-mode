@@ -96,6 +96,8 @@ sequenceDiagram
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
 │   └── review.md         审查结论
 ├── notices/              index.sqlite3 · store.json · legacy/ · backups/（旧 JSONL 自动导入）
+├── agent.daemon.json / patrol.daemon.json   实例 / 启动标识 / 代码摘要 / 身份端口与参数
+├── serve.json / serve.keepalive.json       HTTP 服务归属 / 独立守护进程保活结果
 ├── plans/<ts>-plan.md    规划稿
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```
@@ -104,13 +106,15 @@ sequenceDiagram
 
 ```
 面板轮询 /overview.json ──► keepalive（60s 节流）
-                              ├─ ensure_patrol → 死了就拉起
-                              └─ ensure_agent  → 死了就拉起
+                              ├─ ensure_patrol → 核实退出才拉起；未知阻断
+                              └─ ensure_agent  → 核实退出才拉起；旧版本显式 restart
 patrol ──► 进程死 → reap（settle/stalled）→ 通知
 agent  ──► settle →（gate fail）continue 一次
         ──► settle →（review fail）continue 一次
         ──► codex 额度耗尽 → 自动换 qwen 额度重派
 ```
+
+HTTP 服务与独立守护进程分别持有生命周期锁与实例身份；Host 清理不停止 agent / patrol 或 worker。并发启动、旧版本升级、PID 复用保护和保活失败说明见 [Host 生命周期](host-lifecycle.md)。
 
 守卫（踩过的坑）：agent 首次启动把 offset 定位到 registry 末尾（不回放历史）；只处理 15 分钟内且状态已落地的事件；`sw plan/review` 默认 `--bg`，禁止前台阻塞。
 

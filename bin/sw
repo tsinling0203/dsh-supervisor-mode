@@ -283,24 +283,30 @@ def worker_defaults(h: Path, agent: str | None = None) -> dict:
     return out
 
 
+def update_config_values(h: Path, updates: dict) -> dict:
+    with file_lock(h / "config.lock"):
+        cfgp = h / "config.json"
+        data = bounded_json(cfgp, 1048576) if cfgp.exists() else {}
+        if not isinstance(data, dict):
+            raise ValueError("config must be an object")
+        for dotted, value in updates.items():
+            if not isinstance(dotted, str) or not dotted or any(not key for key in dotted.split(".")):
+                raise ValueError("config key must contain nonempty path components")
+            keys, cur = dotted.split("."), data
+            for key in keys[:-1]:
+                cur = cur.setdefault(key, {})
+                if not isinstance(cur, dict):
+                    raise ValueError("config parent must be an object")
+            if value is None:
+                cur.pop(keys[-1], None)
+            else:
+                cur[keys[-1]] = value
+        write_atomic(cfgp, json.dumps(data, ensure_ascii=False, indent=2))
+        return data
+
+
 def update_config(h: Path, dotted: str, value) -> dict:
-    cfgp = h / "config.json"
-    data = {}
-    if cfgp.exists():
-        try:
-            data = json.loads(cfgp.read_text("utf-8"))
-        except Exception:
-            data = {}
-    keys = dotted.split(".")
-    cur = data
-    for k in keys[:-1]:
-        cur = cur.setdefault(k, {})
-    if value is None:
-        cur.pop(keys[-1], None)
-    else:
-        cur[keys[-1]] = value
-    cfgp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-    return data
+    return update_config_values(h, {dotted: value})
 
 
 def default_patch(h: Path) -> str | None:
@@ -335,13 +341,18 @@ def cmd_dispatch(a) -> int:
     a.mode = "dispatch"
     job, d, meta = _prepare_job(a, h)
     spawn_round(a, h, d, meta, task=a.task, kind="dispatch")
-    ensure_patrol(h)
+    patrol_error = None
+    try:
+        ensure_patrol(h)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # The worker already started: maintenance failure must not suggest retrying it.
+        patrol_error = str(error)
     print(json.dumps({"job": job, "mode": "detached", "owner": meta["owner"],
                       "target": meta["target"], "state": "queued", "dir": str(d),
                       "follow": f"sw wait {job}",
                       "wake": f"run_in_background: sw wait {job} --timeout 3600   # 唯一的完工唤醒通道",
                       "warning": "detached：不在 dsh Jobs 面板、完成不会通知；必须挂 wake 或改用 sw run",
-                      "notify": f"sw inbox --owner {meta['owner']}"}, ensure_ascii=False))
+                      "notify": f"sw inbox --owner {meta['owner']}", "patrol_error": patrol_error}, ensure_ascii=False))
     return 0
 
 
@@ -968,7 +979,7 @@ def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
     relative = path.relative_to(cwd)
     return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues", "history"} or (
         len(relative.parts) == 1 and (
-            path.name in {"config.json", "registry.jsonl", "registry.lock", "pipeline.jsonl", "fallback.log", "dashboard.html"}
+            path.name in {"config.json", "config.lock", "registry.jsonl", "registry.lock", "pipeline.jsonl", "fallback.log", "dashboard.html"}
             or path.name.startswith(("agent.", "patrol.", "serve."))))
 
 
@@ -3047,6 +3058,296 @@ def cmd_reap(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 独立守护进程：持久归属、就绪挑战、单所有者
+
+def daemon_options(name: str, interval, stall=None) -> dict:
+    if name not in ("agent", "patrol") or isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or not 0.05 <= interval <= 86400:
+        raise ValueError("daemon interval must be finite and in 0.05..86400 seconds")
+    value = {"interval": interval}
+    if name == "patrol":
+        if type(interval) is not int or type(stall) is not int or stall < 1:
+            raise ValueError("patrol interval/stall must be positive integers")
+        value["stall"] = stall
+    return value
+
+
+def daemon_record(h: Path, name: str):
+    path = h / (name + ".daemon.json")
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise ValueError("daemon record must not be redirected")
+    record = bounded_json(path, 32768)
+    fields(record, ("v", "name", "instance", "pid", "process_started", "home", "cli_sha256", "port", "options"))
+    if (type(record["v"]) is not int or record["v"] != 1 or record["name"] != name
+            or record["home"] != str(h) or type(record["pid"]) is not int or record["pid"] <= 0
+            or type(record["port"]) is not int or not 1 <= record["port"] <= 65535
+            or not isinstance(record["instance"], str) or not re.fullmatch(r"[a-f0-9]{32}", record["instance"])
+            or not isinstance(record["cli_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", record["cli_sha256"])
+            or (record["process_started"] is not None and (not isinstance(record["process_started"], str) or not record["process_started"].strip()))):
+        raise ValueError("invalid daemon ownership record")
+    fields(record["options"], ("interval", "stall") if name == "patrol" else ("interval",))
+    daemon_options(name, **record["options"])
+    return record
+
+
+def daemon_pid(h: Path, name: str):
+    path = h / (name + ".pid")
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 32:
+        raise ValueError("daemon PID must be a bounded regular file")
+    pid = int(path.read_text().strip())
+    if pid <= 0:
+        raise ValueError("daemon PID must be positive")
+    return pid
+
+
+def daemon_owner_held(h: Path, name: str) -> bool:
+    try:
+        with file_lock(h / (name + ".owner.lock"), blocking=False):
+            return False
+    except BlockingIOError:
+        return True
+
+
+def daemon_health(record: dict) -> dict:
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", record["port"], timeout=0.5)
+    try:
+        connection.request("GET", "/identity/" + record["instance"])
+        response = connection.getresponse()
+        body = response.read(32769)
+        if response.status != 200 or len(body) > 32768:
+            raise ValueError("unrecognized daemon identity response")
+        value = json.loads(body)
+        if not isinstance(value, dict) or value.get("state") not in ("running", "stopping") or {k: v for k, v in value.items() if k != "state"} != record:
+            raise ValueError("daemon health does not match ownership record")
+        return value
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise ValueError("daemon identity is unconfirmed: " + str(error)) from error
+    finally:
+        connection.close()
+
+
+def daemon_inspect(h: Path, name: str) -> dict:
+    result = {"name": name, "state": "stopped", "pid": None, "instance": None,
+              "version_current": None, "reason": None, "record": None}
+    try:
+        record, pid = daemon_record(h, name), daemon_pid(h, name)
+        result["pid"] = pid
+        held = daemon_owner_held(h, name)
+        if record:
+            result.update(record=record, pid=record["pid"], instance=record["instance"],
+                          version_current=record["cli_sha256"] == RUNTIME_SHA256)
+        if pid and (not record or pid != record["pid"]) and service_alive(pid):
+            raise ValueError("live legacy or conflicting PID has no ownership proof")
+        if not record or not service_alive(record["pid"]):
+            if held:
+                raise ValueError("owner lease is held but readiness is unconfirmed")
+            return result
+        started = process_started(record["pid"])
+        if not started or not record["process_started"]:
+            raise ValueError("daemon process start identity is unknown")
+        if started != record["process_started"]:
+            if held:
+                raise ValueError("daemon PID changed while owner lease is held")
+            result.update(state="stale", reason="PID was reused; no signal is permitted")
+            return result
+        if not held:
+            raise ValueError("live daemon has no owner lease")
+        result["state"] = daemon_health(record)["state"]
+        return result
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result.update(state="unknown", reason=str(error))
+        return result
+
+
+def daemon_cleanup(h: Path, name: str, record):
+    current = daemon_record(h, name)
+    if current == record:
+        if current:
+            (h / (name + ".daemon.json")).unlink()
+        pid = daemon_pid(h, name)
+        if pid and ((record and pid == record["pid"]) or (not record and not service_alive(pid))):
+            (h / (name + ".pid")).unlink()
+
+
+def daemon_stop(h: Path, name: str, instance=None, _locked=False) -> dict:
+    if not _locked:
+        with file_lock(h / (name + ".start.lock")):
+            return daemon_stop(h, name, instance, _locked=True)
+    with file_lock(h / (name + ".state.lock")):
+        status = daemon_inspect(h, name)
+        if instance and status["instance"] != instance:
+            raise ValueError("daemon instance changed; refusing to stop another owner")
+        if status["state"] in ("unknown", "stale"):
+            raise ValueError("refusing to signal daemon: " + str(status["reason"]))
+        record = status["record"]
+        if status["state"] == "stopped":
+            daemon_cleanup(h, name, record)
+            return {name: "stopped", "pid": status["pid"], "stopped": False}
+        os.kill(record["pid"], signal.SIGTERM)  # Never signal a process group or its workers.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not service_alive(record["pid"]):
+            break
+        started = process_started(record["pid"])
+        if started and started != record["process_started"]:
+            break
+        time.sleep(0.05)
+    else:
+        return {name: "stopping", "pid": record["pid"], "stopped": False, "instance": record["instance"]}
+    with file_lock(h / (name + ".state.lock")):
+        daemon_cleanup(h, name, record)
+    return {name: "stopped", "pid": record["pid"], "stopped": True, "instance": record["instance"]}
+
+
+def daemon_start(h: Path, name: str, options, accept_options=False,
+                 reconfigure=False, restart=False, instance=None) -> dict:
+    with file_lock(h / (name + ".start.lock")):
+        status = daemon_inspect(h, name)
+        if status["state"] == "unknown":
+            raise ValueError("daemon start is unconfirmed: " + str(status["reason"]))
+        if instance and status["instance"] != instance:
+            raise ValueError("daemon instance changed; refusing to replace another owner")
+        if status["state"] in ("running", "stopping") and not restart:
+            if not status["version_current"]:
+                raise ValueError("daemon CLI version differs; use " + name + " restart after inspecting status")
+            if status["state"] == "stopping":
+                raise ValueError("daemon is still stopping; do not start a replacement yet")
+        # Configuration is committed only after ownership admission, under the same start lock.
+        options = options() if callable(options) else options
+        if restart and accept_options and status["record"]:
+            options = dict(status["record"]["options"])
+        daemon_options(name, **options)
+        if status["state"] in ("running", "stopping"):
+            if restart or (reconfigure and status["record"]["options"] != options):
+                stopped = daemon_stop(h, name, status["instance"], _locked=True)
+                if stopped[name] != "stopped":
+                    raise ValueError("old daemon exit is unconfirmed; replacement was not started")
+            elif accept_options or status["record"]["options"] == options:
+                return {name: "running", "pid": status["pid"], "instance": status["instance"],
+                        "spawned": False, "reused": True, **status["record"]["options"]}
+            else:
+                raise ValueError("daemon options differ; use explicit restart")
+        token = uuid.uuid4().hex
+        argv = [sys.executable, str(Path(__file__).resolve()), name, "_loop", "--instance", token]
+        for key, value in options.items():
+            argv += ["--" + key, str(value)]
+        env = launch_env(); env["SW_HOME"] = str(h)
+        with (h / (name + ".log")).open("a") as log:
+            process = subprocess.Popen(argv, cwd=str(h), env=env, stdout=log, stderr=log,
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
+        # Long-lived HTTP callers must reap their detached daemon children too.
+        import threading
+        threading.Thread(target=process.wait, daemon=True).start()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status = daemon_inspect(h, name)
+            if status["state"] == "running":
+                if not status["version_current"] or (not accept_options and status["record"]["options"] != options):
+                    raise ValueError("startup encountered an incompatible daemon")
+                return {name: "running", "pid": status["pid"], "instance": status["instance"],
+                        "spawned": status["instance"] == token, "reused": status["instance"] != token,
+                        **status["record"]["options"]}
+            if process.poll() is not None:
+                raise ValueError("daemon exited before readiness; inspect " + name + ".log")
+            time.sleep(0.05)
+        raise ValueError("daemon startup is unconfirmed; inspect state before retrying")
+
+
+def daemon_loop(h: Path, name: str, options: dict, instance=None) -> int:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    daemon_options(name, **options)
+    token = instance or uuid.uuid4().hex
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise ValueError("invalid daemon instance")
+    stop = threading.Event()
+    record = None
+    class Identity(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/identity/" + token:
+                self.send_error(404); return
+            body = canonical({**record, "state": "stopping" if stop.is_set() else "running"}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    with file_lock(h / (name + ".owner.lock"), blocking=False):
+        server = None
+        serving = False
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        try:
+            with file_lock(h / (name + ".state.lock")):
+                previous, pid = daemon_record(h, name), daemon_pid(h, name)
+                if pid and (not previous or pid != previous["pid"]) and service_alive(pid):
+                    raise ValueError("live legacy daemon PID cannot be verified")
+                if previous and service_alive(previous["pid"]):
+                    started = process_started(previous["pid"])
+                    if not started or not previous["process_started"] or started == previous["process_started"]:
+                        raise ValueError("prior daemon identity is still live or unconfirmed")
+                if name == "agent":
+                    agent_init_offset(h)  # Before readiness; never replay history on first startup.
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Identity)
+                server.timeout = 0.5
+                record = {"v": 1, "name": name, "instance": token, "pid": os.getpid(),
+                          "process_started": process_started(os.getpid()), "home": str(h),
+                          "cli_sha256": RUNTIME_SHA256, "port": server.server_port, "options": options}
+                if not record["process_started"]:
+                    raise ValueError("cannot establish daemon process identity")
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                serving = True
+                write_atomic(h / (name + ".daemon.json"), canonical(record))
+                write_atomic(h / (name + ".pid"), str(os.getpid()))
+            idle_since = time.monotonic()
+            while not stop.is_set():
+                try:
+                    if name == "agent":
+                        agent_tick(h)
+                    else:
+                        if patrol_tick(h, options["stall"]):
+                            idle_since = time.monotonic()
+                        elif time.monotonic() - idle_since >= 3600:
+                            append_jsonl(h / "patrol.jsonl", {"ts": now(), "event": "exit_idle"})
+                            break
+                except Exception as error:
+                    append_jsonl(h / ("pipeline.jsonl" if name == "agent" else "patrol.jsonl"),
+                                 {"ts": now(), "loop_error": repr(error)})
+                stop.wait(options["interval"])
+        finally:
+            stop.set()
+            if server:
+                if serving:
+                    server.shutdown()
+                server.server_close()
+            with file_lock(h / (name + ".state.lock")):
+                if record:
+                    daemon_cleanup(h, name, record)
+            signal.signal(signal.SIGTERM, previous_handler)
+    return 0
+
+
+def daemon_recent(path: Path, count: int) -> list:
+    if not path.exists():
+        return []
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - 65536))
+        lines = stream.read(65536).splitlines()
+    if size > 65536:
+        lines = lines[1:]
+    rows = []
+    for line in lines[-count:]:
+        try:
+            rows.append(json.loads(line))
+        except (ValueError, UnicodeError):
+            rows.append({"error": "invalid recent log record"})
+    return rows
+
+
 # ---------------------------------------------------------------- patrol（定时巡检）
 
 PATROL_INTERVAL = 120         # 秒：多久记一次进度（默认 2 分钟；config.json 的 patrol.interval 可改）
@@ -3068,21 +3369,14 @@ def patrol_defaults(h: Path) -> tuple[int, int]:
 
 
 def save_patrol_defaults(h: Path, interval: int | None, stall: int | None) -> None:
-    cfg = h / "config.json"
-    data = {}
-    if cfg.exists():
-        try:
-            data = json.loads(cfg.read_text("utf-8"))
-        except Exception:
-            data = {}
-    cur = data.get("patrol") or {}
-    if interval:
-        cur["interval"] = int(interval)
-    if stall:
-        cur["stall"] = int(stall)
-    if cur:
-        data["patrol"] = cur
-        cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    updates = {}
+    for key, value in (("interval", interval), ("stall", stall)):
+        if value is not None:
+            if type(value) is not int or value <= 0 or (key == "interval" and value > 86400):
+                raise ValueError("patrol interval/stall must be positive; interval at most 86400")
+            updates["patrol." + key] = value
+    if updates:
+        update_config_values(h, updates)
 
 
 def trim_jsonl(p: Path, keep: int = 400, min_bytes: int = 262144) -> None:
@@ -3099,34 +3393,14 @@ def trim_jsonl(p: Path, keep: int = 400, min_bytes: int = 262144) -> None:
 
 
 def patrol_pid(h: Path):
-    f = h / "patrol.pid"
-    if not f.exists():
-        return None
-    try:
-        pid = int(f.read_text().strip())
-    except Exception:
-        return None
-    return pid if job_alive(pid) else None
+    status = daemon_inspect(h, "patrol")
+    return status["pid"] if status["state"] == "running" else None
 
 
 def ensure_patrol(h: Path) -> bool:
     """保证有一个常驻巡检进程；dispatch 时自动拉起，用户不必手动。"""
-    if patrol_pid(h):
-        return False
     iv, st = patrol_defaults(h)
-    env = launch_env()
-    env["SW_HOME"] = str(h)
-    log = (h / "patrol.log").open("a", encoding="utf-8")
-    try:
-        p = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "patrol", "_loop",
-             "--interval", str(iv), "--stall", str(st)],
-            cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-            start_new_session=True, env=env)
-        (h / "patrol.pid").write_text(str(p.pid), "utf-8")
-        return True
-    finally:
-        log.close()
+    return daemon_start(h, "patrol", daemon_options("patrol", iv, st), accept_options=True)["spawned"]
 
 
 def _events_mtime(d: Path) -> float:
@@ -3188,23 +3462,7 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
 
 
 def patrol_loop(h: Path, interval: int, stall: int) -> int:
-    """常驻巡检；连续 1 小时没有在跑的 job 就自行退出，下次 dispatch 再拉起。"""
-    idle_ticks = 0
-    while True:
-        try:
-            rows = patrol_tick(h, stall)
-        except Exception as e:  # 巡检自身不能死
-            rows = []
-            append_jsonl(h / "patrol.jsonl", {"ts": now(), "error": repr(e)})
-        idle_ticks = 0 if rows else idle_ticks + 1
-        if idle_ticks >= 60:
-            try:
-                (h / "patrol.pid").unlink()
-            except Exception:
-                pass
-            append_jsonl(h / "patrol.jsonl", {"ts": now(), "event": "exit_idle"})
-            return 0
-        time.sleep(interval)
+    return daemon_loop(h, "patrol", daemon_options("patrol", interval, stall))
 
 
 def cmd_ps(a) -> int:
@@ -3252,48 +3510,32 @@ def cmd_progress(a) -> int:
 def cmd_patrol(a) -> int:
     h = home(a)
     if a.action == "_loop":
-        return patrol_loop(h, a.interval, a.stall)
-    if a.action == "start":
-        save_patrol_defaults(h, a.interval, a.stall)
-        old = patrol_pid(h)
-        if old:                      # 间隔变更要真生效，先停旧进程
-            try:
-                os.kill(old, signal.SIGTERM)
-            except Exception:
-                pass
-            time.sleep(0.3)
-        started = ensure_patrol(h)
-        pid = patrol_pid(h)
         iv, st = patrol_defaults(h)
-        print(json.dumps({"patrol": "running", "pid": pid, "spawned": started,
-                          "interval": iv, "stall": st}, ensure_ascii=False))
-        return 0
-    if a.action == "stop":
-        pid = patrol_pid(h)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            try:
-                (h / "patrol.pid").unlink()
-            except Exception:
-                pass
-        print(json.dumps({"patrol": "stopped", "pid": pid}, ensure_ascii=False))
-        return 0
-    if a.action == "status":
-        pid = patrol_pid(h)
-        iv, st = patrol_defaults(h)
-        last = read_jsonl(h / "patrol.jsonl")[-1:] or [None]
-        print(json.dumps({"patrol": "running" if pid else "stopped", "pid": pid,
-                          "interval": iv, "stall": st,
-                          "last_tick": last[0]}, ensure_ascii=False, indent=2))
-        return 0
-    if a.action == "tick":
-        rows = patrol_tick(h, a.stall)
-        print(json.dumps({"running": len(rows), "rows": rows}, ensure_ascii=False, indent=2))
-        return 0
-    die(f"unknown patrol action: {a.action}")
+        return daemon_loop(h, "patrol", daemon_options("patrol", a.interval if a.interval is not None else iv,
+                                                      a.stall if a.stall is not None else st), a.instance)
+    if a.action in ("start", "restart"):
+        def configured_options():
+            save_patrol_defaults(h, a.interval, a.stall)
+            iv, st = patrol_defaults(h)
+            return daemon_options("patrol", iv, st)
+        result = daemon_start(h, "patrol", configured_options, reconfigure=True,
+                              restart=a.action == "restart", instance=a.instance)
+    elif a.action == "stop":
+        result = daemon_stop(h, "patrol", a.instance)
+    elif a.action == "status":
+        status = daemon_inspect(h, "patrol")
+        result = {"patrol": status.pop("state"), **status, "configured": dict(zip(("interval", "stall"), patrol_defaults(h))),
+                  "last_tick": (daemon_recent(h / "patrol.jsonl", 1) or [None])[0]}
+    elif a.action == "tick":
+        _, st = patrol_defaults(h)
+        stall = a.stall if a.stall is not None else st
+        daemon_options("patrol", 1, stall)
+        rows = patrol_tick(h, stall)
+        result = {"running": len(rows), "rows": rows}
+    else:
+        die("unknown patrol action")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result.get("patrol") == "stopping" else 0
 
 
 # ---------------------------------------------------------------- dashboard（HTML 看板）
@@ -3881,45 +4123,25 @@ def cmd_serve(a) -> int:
 
 
 
-_LAST_KA = {"t": 0.0}
+_LAST_KA = {}
 
 
 def ensure_agent(h: Path) -> bool:
-    """agent 进程死亡时拉起（与 ensure_patrol 对称）。"""
-    pf = h / "agent.pid"
-    if pf.exists():
-        try:
-            if job_alive(int(pf.read_text().strip())):
-                return False
-        except Exception:
-            pass
-    env = launch_env()
-    env["SW_HOME"] = str(h)
-    log = (h / "agent.log").open("a", encoding="utf-8")
-    try:
-        pr = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "agent", "_loop",
-                               "--interval", "1"],
-                              cwd=str(h), stdout=log, stderr=log,
-                              stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-        pf.write_text(str(pr.pid), "utf-8")
-        return True
-    finally:
-        log.close()
+    return daemon_start(h, "agent", daemon_options("agent", 1.0), accept_options=True)["spawned"]
 
 
 def keepalive(h: Path, throttle: float = 60.0) -> None:
-    """只要 serve 活着（面板在用），就顺带保活 patrol 与 agent。"""
-    if time.time() - _LAST_KA["t"] < throttle:
+    """Read requests maintain independent daemons; uncertainty is persisted, not hidden."""
+    if time.monotonic() - _LAST_KA.get(str(h), -float("inf")) < throttle:
         return
-    _LAST_KA["t"] = time.time()
-    try:
-        ensure_patrol(h)
-    except Exception:
-        pass
-    try:
-        ensure_agent(h)
-    except Exception:
-        pass
+    _LAST_KA[str(h)] = time.monotonic()
+    status = {"ts": now(), "cli_sha256": RUNTIME_SHA256, "daemons": {}}
+    for name, ensure in (("patrol", ensure_patrol), ("agent", ensure_agent)):
+        try:
+            status["daemons"][name] = {"ok": True, "spawned": ensure(h)}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            status["daemons"][name] = {"ok": False, "error": str(error)}
+    write_atomic(h / "serve.keepalive.json", canonical(status))
 
 
 def cmd__serve(a) -> int:
@@ -4602,72 +4824,24 @@ def agent_tick(h: Path, interval: float = 1.0) -> int:
 
 def cmd_agent(a) -> int:
     h = home(a)
-    pidfile = h / "agent.pid"
-    if a.action == "stop":
-        pid = None
-        if pidfile.exists():
-            try:
-                pid = int(pidfile.read_text().strip())
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            try:
-                pidfile.unlink()
-            except Exception:
-                pass
-        print(json.dumps({"agent": "stopped", "pid": pid}, ensure_ascii=False))
-        return 0
-    if a.action == "status":
-        pid = None
-        if pidfile.exists():
-            try:
-                pid = int(pidfile.read_text().strip())
-            except Exception:
-                pass
-        alive = job_alive(pid)
-        last = read_jsonl(h / "pipeline.jsonl")[-3:]
-        print(json.dumps({"agent": "running" if alive else "stopped", "pid": pid,
-                          "pipeline": pipeline_config(h), "recent": last},
-                         ensure_ascii=False, indent=2))
-        return 0
-    if a.action == "tick":
-        n = agent_tick(h)
-        print(json.dumps({"processed": n}, ensure_ascii=False))
-        return 0
+    interval = a.interval if a.interval is not None else 1.0
     if a.action == "_loop":
-        while True:
-            try:
-                agent_tick(h)
-            except Exception as e:
-                append_jsonl(h / "pipeline.jsonl", {"ts": now(), "loop_error": repr(e)})
-            time.sleep(a.interval)
-    # start
-    if job_alive(patrol_pid(h)) is False and False:
-        pass
-    old = None
-    if pidfile.exists():
-        try:
-            old = int(pidfile.read_text().strip())
-        except Exception:
-            old = None
-    if old and job_alive(old):
-        print(json.dumps({"agent": "running", "pid": old, "reused": True}, ensure_ascii=False))
-        return 0
-    agent_init_offset(h)          # 关键：首次启动只处理新事件
-    env = launch_env()
-    env["SW_HOME"] = str(h)
-    log = (h / "agent.log").open("a", encoding="utf-8")
-    try:
-        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "agent", "_loop",
-                              "--interval", str(a.interval)],
-                             cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                             start_new_session=True, env=env)
-        pidfile.write_text(str(p.pid), "utf-8")
-    finally:
-        log.close()
-    print(json.dumps({"agent": "running", "pid": p.pid, "interval": a.interval,
-                      "pipeline": pipeline_config(h)}, ensure_ascii=False))
-    return 0
+        return daemon_loop(h, "agent", daemon_options("agent", interval), a.instance)
+    if a.action == "stop":
+        result = daemon_stop(h, "agent", a.instance)
+    elif a.action == "status":
+        status = daemon_inspect(h, "agent")
+        result = {"agent": status.pop("state"), **status, "pipeline": pipeline_config(h),
+                  "recent": daemon_recent(h / "pipeline.jsonl", 3)}
+    elif a.action == "tick":
+        result = {"processed": agent_tick(h)}
+    else:
+        result = daemon_start(h, "agent", daemon_options("agent", interval),
+                              accept_options=a.interval is None, reconfigure=a.interval is not None,
+                              restart=a.action == "restart", instance=a.instance)
+        result["pipeline"] = pipeline_config(h)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result.get("agent") == "stopping" else 0
 
 
 def cmd_prune(a) -> int:
@@ -6124,16 +6298,18 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--bg", action="store_true", help="后台跑，立刻返回（推荐）")
 
     sp = add("agent", cmd_agent, "事件消费者：settle → 自动 review → 失败自动 continue（定时只做兜底）")
-    sp.add_argument("action", choices=["start", "stop", "status", "tick", "_loop"], nargs="?", default="status")
-    sp.add_argument("--interval", type=float, default=1.0)
+    sp.add_argument("action", choices=["start", "restart", "stop", "status", "tick", "_loop"], nargs="?", default="status")
+    sp.add_argument("--interval", type=float, default=None)
+    sp.add_argument("--instance", default=None, help="仅操作指定守护进程实例")
 
     sp = add("reap", cmd_reap, "收尾「进程已死但状态还在 running」的 job")
     sp.add_argument("--reason", default="manual reap")
 
     sp = add("patrol", cmd_patrol, "定时巡检守护：start/stop/status/tick（dispatch 会自动拉起）")
-    sp.add_argument("action", choices=["start", "stop", "status", "tick", "_loop"])
-    sp.add_argument("--interval", type=int, default=PATROL_INTERVAL)
-    sp.add_argument("--stall", type=int, default=PATROL_STALL)
+    sp.add_argument("action", choices=["start", "restart", "stop", "status", "tick", "_loop"])
+    sp.add_argument("--interval", type=int, default=None)
+    sp.add_argument("--stall", type=int, default=None)
+    sp.add_argument("--instance", default=None, help="仅操作指定守护进程实例")
 
     sp = add("brief", cmd_brief, "一行进度（不阻塞，适合随时回答「到哪了」）")
     sp.add_argument("job")

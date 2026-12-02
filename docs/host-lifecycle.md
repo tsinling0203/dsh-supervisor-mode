@@ -45,8 +45,35 @@ sw serve --port 8766 --no-keepalive
 
 服务日志位于 `SW_HOME/serve.log`。HTTP 只监听回环地址，现有数据接口没有身份认证；健康校验用于版本与实例协调，不构成访问控制。
 
+## agent / patrol 的归属与升级
+
+两类独立守护进程均使用实例 ID、进程启动标识、CLI 摘要和就绪响应核实归属。`agent.daemon.json` / `patrol.daemon.json` 是归属记录，旧 `.pid` 仅为兼容副本；生命周期持有 `.owner.lock`，启动和停止由 `.start.lock` 串行化。并发的面板保活与 CLI 启动只会得到一个所有者，直接重复运行内部 `_loop` 也不能绕过锁。
+
+每个进程在随机回环端口提供只读身份响应，端口保存在记录内；它不提供派发或取消接口。停止必须同时匹配记录、存活 PID 的启动标识、所有者锁与响应，且只向该 PID 发送 TERM。停止等待期间仍未确认退出时返回 `stopping` / exit 1，不启动替代进程。不会因身份请求失败就判死或重派业务任务。
+
+```bash
+sw agent status
+sw patrol status
+sw agent restart --instance <status中的实例ID>
+sw patrol restart --instance <status中的实例ID>
+sw agent stop --instance <实例ID>
+sw patrol stop --instance <实例ID>
+```
+
+自动保活只复用相同代码版本。升级后发现已验证的旧版本时，`start` 拒绝静默替换；显式 `restart` 先停止该实例再启动当前版本，保留事件消费位置。agent 重启未指定间隔时沿用原间隔；显式 `start --interval` 修改已验证的同版本进程设置时会安全重启。patrol 的设置来自 config，启动时显式指定的间隔 / 阈值会持久化。
+
+初次 agent 启动在发布就绪记录前将游标定位到历史末尾；重启保留已有游标，停机期间的新事件继续消费。patrol 按实际单调时间累计连续空闲一小时，随后退出并清理自己的记录。`status` 只读取最近 64 KiB 的日志尾部。
+
+未知的旧 PID、复用 PID、损坏记录、未知启动标识或身份响应不匹配都阻止停止。已证明 PID 复用且所有者锁空闲的陈旧记录可在下一次启动时替换，原进程不会收到信号。只有旧 PID 的迁移仍需按上面的方式核实并停止原实例，不能把它当作安全归属证明。
+
+面板保活结果写入 `serve.keepalive.json`，包括旧版本或不确定性错误。`dispatch` 已经启动 worker 后，巡检维护失败会通过返回值 `patrol_error` 报告，仍返回原 job，避免把监控故障变成重复派发。配置修改使用互斥与原子写入，损坏配置拒绝覆盖。
+
 ## 验证范围
 
 `scripts/test-host.mjs` 用临时目录、真实 Node/Python 子进程验证并发安装、内容与权限修复、损坏快照、启动失败、借用、共享补位、崩溃恢复和停用保护。`scripts/test-service.py` 验证 CLI 的健康就绪、归属记录、PID 不确定性和状态根选择。均不重启用户的 DSH，也不热应用 preset。
+
+`scripts/test-daemons.py` 覆盖并发启动、旧版本显式替换、消费位置保留、崩溃恢复、PID 复用、错误实例 / 健康响应、配置并发、巡检时间和派发后维护失败。另一次真实 ali DSF 任务在执行中重启 agent、关闭 Host，仍以首轮 verified / gate pass 完成，只产生一条完成通知；agent / patrol 独立存活并经核验停止。
+
+随后在同一真实任务记录上，从先前的运行时快照启动旧版本 agent。当前 CLI 拒绝自动复用，再通过带实例 ID 的 restart 升级，保留自定义 0.2 秒间隔与原游标；原验收凭据仍有效，任务仍为一轮、完成通知仍为一条。
 
 2026-12-02 的原生 ali DSF 检查使用临时 Host 上下文与真实 Node / Python / DSH 进程：服务就绪后启动 worker，在其 running 阶段清理 Host，HTTP 服务退出而 worker 继续生成 `host-worker.txt=ok`，以退出码 0、首轮 verified / gate pass 完成。真实 DSH 插件启停和面板行为仍须结合最终宿主联调确认，不能用临时上下文测试替代这部分证据。
