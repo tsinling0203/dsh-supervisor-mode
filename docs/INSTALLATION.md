@@ -52,6 +52,8 @@ cd dsh-supervisor-mode
 
 Host 半在 DSH 启动时也会自动就位资产，所以 A/B 方式无需再跑脚本。
 
+`SW_HOME` 可单独指定任务与 CLI 目录，默认 `$DSH_HOME/workers`。升级、服务归属与停用保留语义见 [Host 生命周期](host-lifecycle.md)。
+
 ---
 
 ## 2. 验证
@@ -122,9 +124,11 @@ sw run "创建 a.txt 内容 ok，只回复 DONE" --cwd /tmp/swtest \
 
 ```bash
 lsof -nP -iTCP:8766 -sTCP:LISTEN
-sw serve --stop        # 清掉自己记录的 pid
+sw serve --stop        # 核对实例、进程启动标识与健康响应后停止
 sw serve --port 8767   # 换端口，并同步 bundle config
 ```
+
+同一状态根须先停止原服务再换端口。旧版只有 PID、身份未知或代码版本不同的服务不会被自动杀掉；按 [迁移说明](host-lifecycle.md) 核实归属。
 
 ### `sw run` 立刻失败（settled / failed）
 

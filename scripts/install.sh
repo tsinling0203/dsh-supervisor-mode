@@ -7,7 +7,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
-WORKERS="$DSH_HOME/workers"
+WORKERS="${SW_HOME:-$DSH_HOME/workers}"
 SKILLS="$DSH_HOME/skills/supervisor-worker"
 MODE="${1:-install}"
 
@@ -38,23 +38,46 @@ if [[ "$MODE" == "--check" ]]; then
   exit 0
 fi
 
-mkdir -p "$WORKERS" "$SKILLS"
-install -m 0755 "$ROOT/bin/sw" "$WORKERS/sw"
-for f in "$ROOT"/overlays/*.yml; do install -m 0644 "$f" "$WORKERS/$(basename "$f")"; done
-install -m 0644 "$ROOT/skills/supervisor-worker/SKILL.md" "$SKILLS/SKILL.md"
-install -m 0644 "$ROOT/skills/supervisor-worker/reference.md" "$SKILLS/reference.md"
-
-# 首次安装：写一份最小 config（不动已有配置）
-if [[ ! -f "$WORKERS/config.json" ]]; then
-  cat > "$WORKERS/config.json" <<JSON
-{
-  "worker": { "agent": "dsh", "autoTier": true },
-  "patrol": { "interval": 120, "stall": 600 },
-  "note": "worker 默认引擎 / 巡检间隔；用 sw config set 修改"
-}
-JSON
-  say "已写 $WORKERS/config.json"
-fi
+# Atomic per-file replacement also keeps an executing CLI from seeing a partial file.
+python3 - "$ROOT" "$WORKERS" "$SKILLS" <<'PY'
+import json, os, stat, sys, tempfile
+from pathlib import Path
+root, workers, skills = (Path(p).expanduser().resolve() for p in sys.argv[1:])
+workers.mkdir(parents=True, exist_ok=True)
+skills.mkdir(parents=True, exist_ok=True)
+assets = [(root / 'bin/sw', workers / 'sw', 0o755)]
+assets += [(source, workers / source.name, 0o644) for source in (root / 'overlays').glob('*.yml')]
+assets += [(root / 'skills/supervisor-worker' / name, skills / name, 0o644) for name in ('SKILL.md', 'reference.md')]
+loaded = [(target, source.read_bytes(), mode) for source, target, mode in assets]
+for target, data, mode in loaded:
+    if target.is_symlink() or (target.exists() and not stat.S_ISREG(target.stat().st_mode)):
+        raise ValueError('managed asset is not a regular file: ' + str(target))
+    fd, temporary = tempfile.mkstemp(prefix='.asset-', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), mode)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+config = {'worker': {'agent': 'dsh', 'autoTier': True}, 'patrol': {'interval': 120, 'stall': 600}}
+fd, temporary = tempfile.mkstemp(prefix='.config-', dir=str(workers))
+try:
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(config, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        # Publish a complete file without replacing a concurrent install's config.
+        os.link(temporary, workers / 'config.json')
+    except FileExistsError:
+        pass
+finally:
+    os.unlink(temporary)
+PY
 
 say ""
 say "--- doctor ---"

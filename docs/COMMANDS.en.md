@@ -246,7 +246,8 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 
 | Command | Meaning |
 |---|---|
-| `sw serve [--port 8766] [--stop]` | panel data service; keeps patrol/agent alive |
+| `sw serve [--port 8766] [--no-keepalive]` | returns after verified readiness; health is read-only, other reads keep patrol/agent alive by default |
+| `sw serve --stop [--instance ID]` | verifies ownership, PID start and health before signaling; [lifecycle](host-lifecycle.en.md) |
 | `sw patrol start\|stop\|status\|tick` | reconciliation: reap / stall / idle exit |
 | `sw agent start\|stop\|status\|tick` | event consumer: settle→review→continue, quota fallback |
 

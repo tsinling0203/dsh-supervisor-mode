@@ -47,8 +47,9 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_HOME = (Path.home() / ".dsh" / "workers")
+DEFAULT_HOME = (Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh").expanduser() / "workers").resolve()
 STATES = ("queued", "running", "settled", "verified", "canceled")
+RUNTIME_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if "__file__" in globals() else None
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -3754,48 +3755,129 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
                        "owner": owner}, "jobs": jobs}
 
 
-def cmd_serve(a) -> int:
-    """本地只读服务：/overview.json（CORS 开放）+ /dashboard.html，供 dsh 内的 Workers 面板轮询。"""
-    h = home(a)
-    pidfile = h / "serve.pid"
-    if a.stop:
-        pid = None
-        if pidfile.exists():
-            try:
-                pid = int(pidfile.read_text().strip())
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            try:
-                pidfile.unlink()
-            except Exception:
-                pass
-        print(json.dumps({"served": False, "pid": pid}, ensure_ascii=False))
-        return 0
-    if pidfile.exists():
-        try:
-            if job_alive(int(pidfile.read_text().strip())):
-                print(json.dumps({"served": True, "url": f"http://127.0.0.1:{a.port}/",
-                                  "port": a.port, "reused": True}, ensure_ascii=False))
-                return 0
-        except Exception:
-            pass
-    env = launch_env()
-    env["SW_HOME"] = str(h)
-    log = (h / "serve.log").open("a", encoding="utf-8")
+def service_health(port: int, timeout=0.5) -> dict | None:
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_serve",
-                              "--port", str(a.port)],
-                             cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                             start_new_session=True, env=env)
-        pidfile.write_text(str(p.pid), "utf-8")
-        time.sleep(0.5)
+        connection.request("GET", "/health.json")
+        response = connection.getresponse()
+        body = response.read(32769)
+        if response.status != 200 or len(body) > 32768:
+            raise ValueError("port is occupied by an unrecognized service")
+        value = json.loads(body)
+        if not isinstance(value, dict) or value.get("kind") != "sw-overview" or value.get("protocol") != 1:
+            raise ValueError("port is occupied by an unrecognized service")
+        return value
+    except ConnectionRefusedError:
+        return None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise ValueError("overview service identity could not be verified: " + str(error)) from error
     finally:
-        log.close()
-    print(json.dumps({"served": True, "url": f"http://127.0.0.1:{a.port}/",
-                      "overview": f"http://127.0.0.1:{a.port}/overview.json",
-                      "port": a.port, "pid": p.pid}, ensure_ascii=False))
-    return 0
+        connection.close()
+
+
+def service_matches(health: dict, h: Path, port: int, keepalive_=True) -> bool:
+    return bool(health.get("home") == str(h) and health.get("port") == port
+                and health.get("cli_sha256") == RUNTIME_SHA256 and health.get("keepalive") is keepalive_)
+
+
+def service_record(h: Path):
+    path = h / "serve.json"
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise ValueError("service ownership record must not be redirected")
+    record = bounded_json(path, 32768)
+    fields(record, ("v", "instance", "pid", "process_started", "home", "port", "cli_sha256", "keepalive"))
+    if (type(record["v"]) is not int or record["v"] != 1
+            or not isinstance(record["instance"], str) or not re.fullmatch(r"[a-f0-9]{32}", record["instance"])
+            or type(record["pid"]) is not int or record["pid"] <= 0 or record["home"] != str(h)
+            or type(record["port"]) is not int or not 1 <= record["port"] <= 65535
+            or type(record["keepalive"]) is not bool
+            or not isinstance(record["cli_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", record["cli_sha256"])
+            or (record["process_started"] is not None and (not isinstance(record["process_started"], str) or not record["process_started"].strip()))):
+        raise ValueError("invalid service ownership record; inspect serve.json")
+    return record
+
+
+def service_alive(pid) -> bool:
+    """Permission errors are uncertainty, never proof that an owner exited."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return job_alive(pid)
+
+
+def service_result(health: dict, reused=False) -> dict:
+    return {"served": True, "reused": reused, "pid": health["pid"], "instance": health["instance"],
+            "port": health["port"], "url": f"http://127.0.0.1:{health['port']}/",
+            "overview": f"http://127.0.0.1:{health['port']}/overview.json"}
+
+
+def cmd_serve(a) -> int:
+    h = home(a)
+    if not 1 <= a.port <= 65535:
+        die("serve port must be 1..65535")
+    if getattr(a, "instance", None) and not re.fullmatch(r"[a-f0-9]{32}", a.instance):
+        die("invalid service instance")
+    if a.stop:
+        with file_lock(h / "serve.lock"):
+            record = service_record(h)
+            if not record:
+                if (h / "serve.pid").exists():
+                    die("legacy PID has no ownership proof; inspect it before stopping")
+                print(json.dumps({"served": False, "stopped": False}))
+                return 0
+            if getattr(a, "instance", None) and a.instance != record["instance"]:
+                die("service instance changed; refusing to stop another owner")
+            if not service_alive(record["pid"]):
+                (h / "serve.json").unlink()
+                if (h / "serve.pid").exists() and (h / "serve.pid").read_text().strip() == str(record["pid"]):
+                    (h / "serve.pid").unlink()
+                print(json.dumps({"served": False, "stale": True}))
+                return 0
+            if not record.get("process_started") or process_started(record["pid"]) != record["process_started"]:
+                die("service PID identity changed or is unknown; refusing to signal it")
+            health = service_health(record["port"])
+            if not health or any(health.get(key) != record[key] for key in record):
+                die("service health does not match its owner; refusing to signal it")
+            os.kill(record["pid"], signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while service_alive(record["pid"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        stopped = not service_alive(record["pid"])
+        print(json.dumps({"served": not stopped, "stopped": stopped, "pid": record["pid"]}))
+        return 0 if stopped else 1
+    keepalive_ = not getattr(a, "no_keepalive", False)
+    health = service_health(a.port)
+    if health:
+        if not service_matches(health, h, a.port, keepalive_):
+            die("port belongs to another state root, CLI version or keepalive configuration")
+        print(json.dumps(service_result(health, reused=True)))
+        return 0
+    instance = getattr(a, "instance", None) or uuid.uuid4().hex
+    argv = [sys.executable, str(Path(__file__).resolve()), "_serve", "--port", str(a.port), "--instance", instance]
+    if not keepalive_:
+        argv.append("--no-keepalive")
+    env = launch_env(); env["SW_HOME"] = str(h)
+    with (h / "serve.log").open("a") as log:
+        process = subprocess.Popen(argv, cwd=str(h), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                                   start_new_session=True, env=env)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        health = service_health(a.port)
+        if health:
+            if not service_matches(health, h, a.port, keepalive_):
+                die("overview startup met another state root or runtime")
+            print(json.dumps(service_result(health, reused=health["instance"] != instance)))
+            return 0
+        if process.poll() is not None:
+            die("overview service exited before readiness; inspect serve.log", 1)
+        time.sleep(0.05)
+    die("overview startup is unconfirmed; inspect serve.log and process state before retrying", 1)
 
 
 
@@ -3845,6 +3927,12 @@ def cmd__serve(a) -> int:
     from urllib.parse import parse_qs, urlparse
 
     h = home(a)
+    if not 1 <= a.port <= 65535:
+        die("serve port must be 1..65535")
+    instance = getattr(a, "instance", None) or uuid.uuid4().hex
+    if not re.fullmatch(r"[a-f0-9]{32}", instance):
+        die("invalid service instance")
+    record = None
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, body: bytes, ctype: str):
@@ -3868,7 +3956,11 @@ def cmd__serve(a) -> int:
 
         def do_GET(self):
             path = urlparse(self.path).path
-            keepalive(h)
+            if path == "/health.json":
+                self._send(200, json.dumps({**record, "ok": True, "kind": "sw-overview", "protocol": 1}).encode(), "application/json")
+                return
+            if not getattr(a, "no_keepalive", False):
+                keepalive(h)
             if path in ("/overview.json", "/overview"):
                 qs = parse_qs(urlparse(self.path).query)
                 owner = (qs.get("owner") or [None])[0]
@@ -3895,6 +3987,8 @@ def cmd__serve(a) -> int:
             self._send(404, b"not found", "text/plain")
 
         def log_message(self, fmt, *args):
+            if urlparse(self.path).path == "/health.json":
+                return
             # 访问日志进 serve.log：用来确认页面真的在轮询（而非只是 curl）
             try:
                 with (h / "serve.log").open("a", encoding="utf-8") as f:
@@ -3902,8 +3996,47 @@ def cmd__serve(a) -> int:
             except Exception:
                 pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    srv.serve_forever()
+    with file_lock(h / "serve.owner.lock", blocking=False):
+        with file_lock(h / "serve.lock"):
+            previous = service_record(h)
+            if previous and service_alive(previous["pid"]):
+                started = process_started(previous["pid"])
+                if not started or not previous.get("process_started") or started == previous["process_started"]:
+                    die("this state root already has a live service; inspect serve.json")
+            if not previous and (h / "serve.pid").exists():
+                legacy = int((h / "serve.pid").read_text())
+                if legacy <= 0 or service_alive(legacy):
+                    die("legacy service PID is still live and cannot be verified")
+            srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+            record = {"v": 1, "instance": instance, "pid": os.getpid(), "process_started": process_started(os.getpid()),
+                      "home": str(h), "port": a.port, "cli_sha256": RUNTIME_SHA256,
+                      "keepalive": not getattr(a, "no_keepalive", False)}
+            write_atomic(h / "serve.json", canonical(record))
+            write_atomic(h / "serve.pid", str(os.getpid()))
+        old_handler = signal.getsignal(signal.SIGTERM)
+        def terminate(signum, frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, terminate)
+        try:
+            if getattr(a, "follow_parent", False):
+                import threading
+                def follow_parent():
+                    try:
+                        while sys.stdin.buffer.read(4096):
+                            pass
+                    finally:
+                        srv.shutdown()
+                threading.Thread(target=follow_parent, daemon=True).start()
+            srv.serve_forever()
+        finally:
+            srv.server_close()
+            signal.signal(signal.SIGTERM, old_handler)
+            with file_lock(h / "serve.lock"):
+                current = load_json(h / "serve.json") or {}
+                if current.get("instance") == instance and current.get("pid") == os.getpid():
+                    (h / "serve.json").unlink()
+                    if (h / "serve.pid").exists() and (h / "serve.pid").read_text().strip() == str(os.getpid()):
+                        (h / "serve.pid").unlink()
     return 0
 
 
@@ -5950,8 +6083,13 @@ def main(argv: list[str]) -> int:
     sp = add("serve", cmd_serve, "本地只读服务：/overview.json + /dashboard.html（给 dsh 内面板轮询）")
     sp.add_argument("--port", type=int, default=8766)
     sp.add_argument("--stop", action="store_true")
+    sp.add_argument("--instance", default=None, help="只停止已核实的指定服务实例")
+    sp.add_argument("--no-keepalive", action="store_true", help="只提供读取服务，不拉起 patrol/agent")
 
     sp = add("_serve", cmd__serve, "(内部) 服务进程")
+    sp.add_argument("--instance", default=None)
+    sp.add_argument("--no-keepalive", action="store_true")
+    sp.add_argument("--follow-parent", action="store_true", help="stdin 生命周期管道关闭后，只停止本服务")
     sp.add_argument("--port", type=int, default=8766)
 
     sp = add("config", cmd_config, "查看/设置 worker 默认引擎、模型、档位")

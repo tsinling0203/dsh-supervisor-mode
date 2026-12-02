@@ -287,7 +287,8 @@ sw run "<任务>" --effort high                               # 只调档位（d
 
 | 命令 | 说明 |
 |---|---|
-| `sw serve [--port 8766] [--stop]` | 面板数据服务（`/overview.json`、`/dashboard.html`）；顺带保活 patrol/agent |
+| `sw serve [--port 8766] [--no-keepalive]` | 核实就绪后返回；`/health.json` 只读，其他读请求默认保活 patrol/agent |
+| `sw serve --stop [--instance ID]` | 核对归属、PID 启动标识与健康响应后停止；[生命周期说明](host-lifecycle.md) |
 | `sw patrol start\|stop\|status\|tick` | 定时对账：进程死→reap、10 分钟无事件→告警、空闲 1h 自退 |
 | `sw agent start\|stop\|status\|tick` | 事件消费者：settle→review→continue、额度耗尽→换 qwen 重派 |
 

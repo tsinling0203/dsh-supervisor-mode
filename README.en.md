@@ -211,6 +211,8 @@ Task records default to `~/.dsh/workers/`. Override this location with `SW_HOME`
 
 `sw serve` provides panel data at `127.0.0.1:8766` by default and keeps `sw patrol` and `sw agent` running. Patrol checks processes and stalled tasks. The event consumer handles retries and optional reviews according to the `pipeline` configuration. Automatic review is disabled by default.
 
+The Host atomically installs assets by content and starts its service from an immutable snapshot. It only borrows services with matching state roots and code versions. Disposal stops owned services while preserving workers and records. See [Host lifecycle](docs/host-lifecycle.en.md) for ownership, shared replacement and legacy migration.
+
 ## Documentation and development
 
 | Guide | 中文 | English |

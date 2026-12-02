@@ -43,6 +43,8 @@ plugin_manager(action: install_bundle,
 
 The Host half also installs these assets on DSH startup, so A/B need no script.
 
+`SW_HOME` independently selects state and CLI storage; its default is `$DSH_HOME/workers`. See [Host lifecycle](host-lifecycle.en.md) for upgrades, ownership and disposal retention.
+
 ## 2. Verify
 
 ```
@@ -69,7 +71,7 @@ sw run "create a.txt with ok, reply DONE" --cwd /tmp/swtest --verify "test -s a.
 |---|---|
 | Mode not in picker | `include:preset-supervisor` inactive, or `selectedDefault` points to a removed preset id; restart DSH |
 | Workers button missing | check console for `conversation.session.header.utilities` errors; ensure port 8766 is reachable |
-| `sw serve` port busy | `lsof -nP -iTCP:8766 -sTCP:LISTEN`, `sw serve --stop`, or change `port` in `cordis.patch.yml` |
+| `sw serve` port busy | Inspect with `lsof -nP -iTCP:8766 -sTCP:LISTEN`; verified `sw serve --stop` before changing ports in the same root. Unknown/legacy owners require [migration checks](host-lifecycle.en.md) |
 | `failed to read overlay …ENOENT` | assets missing → `./scripts/install.sh` or restart DSH |
 | `MISSING_CREDENTIAL` | no key in env or `~/.dsh/.credentials.yaml` refs |
 | `UNSUPPORTED_REASONING_EFFORT` | opencode-go/qwen flash only accepts `high`; sw forces it |

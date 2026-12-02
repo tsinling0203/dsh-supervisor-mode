@@ -53,6 +53,12 @@ echo "== 敏感信息 =="
 echo "== 验收、事件恢复与进程取消（离线回归） =="
 python3 scripts/test-reliability.py && ok "reliability" || bad "reliability"
 
+echo "== Host 资产与服务归属（离线联调） =="
+python3 scripts/test-service.py && ok "service ownership" || bad "service ownership"
+if command -v node >/dev/null 2>&1; then
+  node --test scripts/test-host.mjs && ok "host lifecycle" || bad "host lifecycle"
+fi
+
 echo
 [[ $fail -eq 0 ]] && echo "smoke: PASS" || echo "smoke: FAIL"
 exit $fail
