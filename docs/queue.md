@@ -83,6 +83,8 @@ sw apply consume --apply --verify-origin
 
 ## 重放与中断恢复
 
+验收 / 审查监督进程消失时，先用 `sw recover JOB` 查看本次进程与凭据。完整当前凭据可 `--apply` 补交；确认原操作已结束但结论缺失时，用 `--apply --ack-uncertain` 记录 unknown，再显式 `sw verify JOB` 或 `sw review JOB --bg` 完成同一轮。`queue retry` 会重跑业务，不应用来代替完成步骤恢复。详情见[恢复指南](quality-recovery.md)。
+
 批量导入先检查全部字段、执行配置、未知依赖和 DAG 环，再写 preparing 日志和 job；整个批次 ready 后才允许准入。契约每批 1–100 项、文件不超过 1 MiB，单项任务不超过 64000 字符。
 
 同一批次 ID、相同 JSON 内容和基准目录重放只返回原记录，不增加轮次；owner 和初始默认值保留。更改契约必须使用新批次 / job ID。部分导入返回 uncertain / exit 3，先检查 `$SW_HOME/queues/imports/` 与相应 job，再运行：

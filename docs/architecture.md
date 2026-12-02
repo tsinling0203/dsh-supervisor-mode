@@ -93,6 +93,7 @@ sequenceDiagram
 │   ├── task.md           任务书原文        verify.txt   gate
 │   ├── overlay.yml       按 provider 自动生成的 worker overlay
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
+│   │   └── quality/      各次 baseline / verify / integration / review 意图、原始输出、退出事实与结论
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
 │   └── review.md         审查结论
 ├── notices/              index.sqlite3 · store.json · legacy/ · backups/（旧 JSONL 自动导入）

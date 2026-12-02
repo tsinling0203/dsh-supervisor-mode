@@ -33,6 +33,8 @@ Workers receive `SW_JOB_ID`, `SW_ROUND`, `SW_HOME` and `SW_REPORT_FILE`. Optiona
 
 `result get` returns separate report, execution, verification, review and jobs fields. Execution records the supervisor-observed PID identity, actual exit, engine, cwd, timeout and outcome. Running/missing exit facts remain null; legacy evidence is labeled legacy_round or missing. Each round retains its latest verification/review copies. Status includes a compact current-report summary; fetch full detail by round.
 
+The `quality` field identifies the round's independent attempt directory and, for the current round, pending intents and uncertain outcomes. Repeating verification preserves previous raw logs under `r<N>/quality/`. Inspect interruptions with `sw recover JOB`; see the [recovery guide](quality-recovery.en.md).
+
 ## External jobs
 
 Training, export or batch work may outlive the worker. Attachment observes execution-side evidence without adopting, restarting or signaling the external process. Save as `link.json`:

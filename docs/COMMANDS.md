@@ -137,6 +137,7 @@ Worker 可选写 `SW_REPORT_FILE` 自动收录。所需长作业未 complete 时
 |---|---|
 | `sw verify <job> [--cmd "<gate>"] [--expect <glob>]` | 复跑 gate，写 `verdict.json`；pass → exit 0 |
 | `sw verify <job> --check` | 不执行 gate，只检查上次通过验收时记录的工作目录与产物指纹；失效 → exit 1 |
+| `sw recover <job> [--apply] [--ack-uncertain]` | 检查完成操作中断；只补交完整当前凭据或确认记录 unknown，不运行任务；[恢复指南](quality-recovery.md) |
 | `sw verify <job> --allow-test-changes` | 复跑 gate，并明确认可本次测试审计告警；认可记录写入 `verdict.json` |
 | `sw continue <job> "<差异>"` | 用 worker 自己的 session/thread 续跑；settled 后自动重跑 gate |
 | `sw review <job> [--agent codex\|claude\|dsh] [--bg]` | 只读审查 → `jobs/<job>/review.md` + `VERDICT: PASS/FAIL` |

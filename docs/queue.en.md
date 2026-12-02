@@ -89,6 +89,8 @@ sw queue retry JOB --message "Correction requirements"
 sw queue retry JOB --ack-uncertain
 ```
 
+If a gate/review supervisor disappeared, first inspect `sw recover JOB`. Commit a complete current receipt with `--apply`, or acknowledge a proven-ended action with a missing conclusion via `--apply --ack-uncertain`, then explicitly rerun only `verify` / `review --bg`. Queue retry repeats business work and should not substitute for completion recovery. See the [guide](quality-recovery.en.md).
+
 Partial-import recovery requires the original configuration. Unrecognized job directories are retained. Known live worker/gate/review processes block retry even with acknowledgement. Orphaned external processes still require inspection and handling; acknowledgement is not process takeover. Missing starting snapshots or already applied isolated delivery require resolving the workspace and creating a new task.
 
 Managed `continue` requeues instead of launching immediately. Pipeline continuation and quota fallback cannot bypass admission. Manual retry may exceed the automatic budget, while still respecting capacity. Prune preserves records referenced by queued dependencies; a subsequent sweep may remove parents after referring records are gone.

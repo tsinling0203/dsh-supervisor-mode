@@ -79,6 +79,7 @@ sequenceDiagram
 │   ├── task.md           task text            verify.txt  gate
 │   ├── overlay.yml       generated per provider/model
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
+│   │   └── quality/      independent baseline / verification / origin / review intents, raw logs and observed conclusions
 │   ├── verdict.json      gate evidence
 │   └── review.md         review verdict
 ├── notices/              index.sqlite3 · store.json · legacy/ · backups/ (old JSONL imports automatically)

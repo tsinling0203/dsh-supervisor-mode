@@ -1102,20 +1102,64 @@ def failed_test_ids(text: str) -> list[str]:
     return sorted(ids)
 
 
+def attempt_dir(d: Path, meta: dict, kind: str) -> Path:
+    base = d / ("r" + str(len(meta.get("rounds") or []))) / "quality"
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=kind + "-", dir=str(base)))
+
+
+def tracked_launch(logs: Path, argv: list, cwd: str, **kwargs):
+    """The exec child records its identity before running any actual command."""
+    launch = {"v": 1, "id": uuid.uuid4().hex, "argv": argv, "cwd": str(Path(cwd).resolve()),
+              "supervisor_pid": os.getpid(), "supervisor_started": process_started(os.getpid()), "started": now()}
+    write_atomic(logs / "launch.json", canonical(launch))
+    write_atomic(logs / "process.json", canonical({**launch, "state": "starting"}))
+    try:
+        return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_exec", "--logs", str(logs)],
+                                cwd=cwd, start_new_session=os.name != "nt", **kwargs)
+    except OSError as error:
+        write_atomic(logs / "process.json", canonical({**launch, "state": "not_started", "error": str(error)}))
+        raise
+
+
+def cmd_exec(a) -> int:
+    logs = Path(a.logs).resolve()
+    with file_lock(logs / "launch.lock"):
+        launch = bounded_json(logs / "launch.json", 1048576)
+        current = bounded_json(logs / "process.json", 1048576)
+        if current.get("state") != "starting" or current.get("id") != launch.get("id"):
+            return 125  # Recovery fenced a delayed launcher before it ran business code.
+        process = {**launch, "pid": os.getpid(), "pgid": os.getpgrp() if os.name != "nt" else None,
+                   "process_started": process_started(os.getpid()), "state": "running"}
+        write_atomic(logs / "process.json", canonical(process))
+        try:
+            os.chdir(launch["cwd"])
+            os.execvpe(launch["argv"][0], launch["argv"], os.environ)
+        except OSError as error:
+            process.update(state="exited", exit=127, ended=now(), error=str(error))
+            write_atomic(logs / "process.json", canonical(process))
+            return 127
+
+
+def finish_tracked(logs: Path, code: int) -> None:
+    process = bounded_json(logs / "process.json", 1048576)
+    process.update(state="exited", exit=code, ended=now())
+    write_atomic(logs / "process.json", canonical(process))
+
+
 def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
                  canceled=None) -> dict:
     """完整输出落盘；内存仅保存尾部和失败用例身份，超时清理整个进程组。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     started = now()
-    with (out_dir / "stdout.log").open("wb") as out, (out_dir / "stderr.log").open("wb") as err:
-        proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=out, stderr=err,
-                                stdin=subprocess.DEVNULL, start_new_session=os.name != "nt")
+    with (out_dir / "stdout.log").open("xb") as out, (out_dir / "stderr.log").open("xb") as err:
+        argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
+        proc = tracked_launch(out_dir, argv, cwd, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
         process = {"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None,
                    "process_started": process_started(proc.pid), "state": "running", "started": started}
         deadline = time.monotonic() + max(1, timeout)
         timed_out, was_canceled = False, False
         try:
-            write_atomic(out_dir / "process.json", json.dumps(process))
             while proc.poll() is None:
                 was_canceled = bool(canceled and canceled())
                 if time.monotonic() >= deadline or was_canceled:
@@ -1128,8 +1172,7 @@ def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
             if proc.poll() is None:
                 stop_worker(process, proc)
                 proc.wait()
-        process.update(state="exited", exit=code, ended=now())
-        write_atomic(out_dir / "process.json", json.dumps(process))
+        finish_tracked(out_dir, code)
     tails, failures, complete = [], set(), True
     for name in ("stdout.log", "stderr.log"):
         path = out_dir / name
@@ -1151,11 +1194,13 @@ def execute_gate(cmd: str, cwd: str, out_dir: Path, timeout: int,
                     complete = False
                 else:
                     failures.update(ids)
-    return {"cmd": cmd, "exit": 130 if was_canceled else 124 if timed_out else code,
+    result = {"cmd": cmd, "exit": 130 if was_canceled else 124 if timed_out else code,
             "process_exit": code, "timed_out": timed_out, "canceled": was_canceled,
             "started": started, "ended": now(), "failures": sorted(failures),
             "stdout_tail": tails[0][-4000:], "stderr_tail": tails[1][-2000:],
             "logs": str(out_dir), "failure_ids_complete": complete}
+    write_atomic(out_dir / "gate-result.json", json.dumps(result, ensure_ascii=False, indent=2))
+    return result
 
 
 def capture_manifest(h: Path, meta: dict) -> dict:
@@ -1257,7 +1302,7 @@ def cmd_apply(a) -> int:
         meta = load_meta(d)
         if not meta.get("isolation") or meta["isolation"].get("state") != "ready":
             die("apply requires an isolated workspace")
-        if meta.get("state") != "verified" or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid")):
+        if meta.get("quality_uncertain") or meta.get("state") != "verified" or meta.get("verification_pid") or meta.get("review_pending") or job_alive(meta.get("watcher_pid")):
             die("apply requires a finished, verified worker")
         links_ok, links_reason = linked_gate(h, d, meta)
         if not links_ok:
@@ -1304,7 +1349,7 @@ def cmd_apply(a) -> int:
             return 1
         if previous:
             if a.apply and a.verify_origin:
-                result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
+                result = execute_gate(meta["verify_cmd"], str(origin), attempt_dir(d, meta, "integration"), 1800)
                 previous.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result,
                                 origin_workspace=workspace_evidence(str(origin), h, meta.get("expect") or []),
                                 reverified_at=now(), after={name: file_digest(safe_file(origin, name)) for name in names})
@@ -1352,7 +1397,7 @@ def cmd_apply(a) -> int:
                 copy_snapshot_file(safe_file(stage, name), target)
         record.update(state="applied", ended=now(), after={name: file_digest(safe_file(origin, name)) for name in names})
         if a.verify_origin:
-            result = execute_gate(meta["verify_cmd"], str(origin), d / "integration-verify", 1800)
+            result = execute_gate(meta["verify_cmd"], str(origin), attempt_dir(d, meta, "integration"), 1800)
             record.update(state="verified" if result["exit"] == 0 else "verification_failed", verification=result)
             record["origin_workspace"] = workspace_evidence(str(origin), h, meta.get("expect") or [])
             record["after"] = {name: file_digest(safe_file(origin, name)) for name in names}
@@ -1425,7 +1470,7 @@ def cmd_unapply(a) -> int:
 
 def prepare_baseline(h: Path, d: Path, meta: dict) -> None:
     if meta.get("baseline"):
-        result = execute_gate(meta["verify_cmd"], meta["cwd"], d / "baseline-gate", 1800,
+        result = execute_gate(meta["verify_cmd"], meta["cwd"], attempt_dir(d, meta, "baseline"), 1800,
                               canceled=lambda: load_meta(d).get("state") == "canceled")
         write_atomic(d / "baseline-verdict.json", json.dumps(result, ensure_ascii=False, indent=2))
     if load_meta(d).get("state") == "canceled":
@@ -1602,6 +1647,8 @@ def audit_tests(h: Path, d: Path, meta: dict) -> dict:
 
 def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                timeout: int = 1800, allow_test_changes: bool = False, _lease_held: bool = False) -> dict:
+    if meta.get("strict_tests"):
+        validate_test_command(cmd)
     if meta.get("exclusive") and not _lease_held:
         with workspace_lease(h, d, meta):
             return run_verify(h, d, meta, cmd, expect, timeout, allow_test_changes, _lease_held=True)
@@ -1613,8 +1660,18 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                 raise ValueError("worker round changed before verification")
             if current.get("state") in ("queued", "running", "canceled"):
                 raise ValueError("verification requires a settled worker")
+            if current.get("verification_pending") or current.get("review_pending") or queue_action_alive(d, current):
+                raise ValueError("completion action is active or uncertain; inspect sw recover before verification")
+            if current.get("verification_pid") and current["verification_pid"] != os.getpid():
+                raise ValueError("previous verification is uncertain; inspect sw recover")
             meta.clear()
             meta.update(current)
+            logs = attempt_dir(d, meta, "verify")
+            pending = {"kind": "verify", "id": logs.name, "round": len(meta.get("rounds") or []),
+                       "pid": os.getpid(), "process_started": process_started(os.getpid()), "logs": str(logs),
+                       "started": now(), "cmd": cmd, "expect": expect, "allow_test_changes": bool(allow_test_changes)}
+            write_atomic(logs / "operation.json", canonical(pending))
+            meta["verification_pending"] = pending
             meta["verification_pid"] = os.getpid()
             save_meta(d, meta)
         try:
@@ -1622,17 +1679,19 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         finally:
             with file_lock(d / "job.lock"):
                 current = load_meta(d)
-                if current.get("verification_pid") == os.getpid():
+                if (current.get("verification_pending") or {}).get("id") == pending["id"] and (current.get("verdict") or {}).get("operation") == pending["id"]:
                     current.pop("verification_pid", None)
+                    current.pop("verification_pending", None)
                     save_meta(d, current)
-                meta.pop("verification_pid", None)
+                    meta.pop("verification_pid", None)
+                    meta.pop("verification_pending", None)
 
 
 def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                  timeout: int, allow_test_changes: bool) -> dict:
     if meta.get("strict_tests"):
         validate_test_command(cmd)
-    gate = execute_gate(cmd, meta["cwd"], d / "verify-logs", timeout,
+    gate = execute_gate(cmd, meta["cwd"], Path(meta["verification_pending"]["logs"]), timeout,
                         canceled=lambda: load_meta(d).get("state") == "canceled")
     code, out, err = gate["exit"], gate["stdout_tail"], gate["stderr_tail"]
     base = load_json(d / "baseline-verdict.json") if meta.get("baseline") else None
@@ -1686,8 +1745,16 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
         "linked_jobs_ok": links_ok,
         "scope_ok": scope_ok,
         "changes": {key: value for key, value in changes.items() if key != "after"} if changes else None,
-        "logs": gate["logs"],
+        "logs": gate["logs"], "operation": meta["verification_pending"]["id"],
     }
+    return publish_verdict(h, d, meta, v)
+
+
+def publish_verdict(h: Path, d: Path, meta: dict, v: dict) -> dict:
+    verdict, code, cmd, expect = v["verdict"], v["exit"], v["cmd"], v["expect"]
+    arts_ok, evidence, audit = v["expect_ok"], v["workspace"], v["test_audit"]
+    comparison, scope_ok = v["baseline_comparison"], v["scope_ok"]
+    write_atomic(Path(v["logs"]) / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
     write_atomic(d / "verdict.json", json.dumps(v, ensure_ascii=False, indent=2))
     if meta.get("rounds"):
         history = d / f"r{len(meta['rounds'])}"
@@ -1699,7 +1766,8 @@ def _verify_once(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
     meta["verdict"] = {"verdict": verdict, "exit": code, "cmd": cmd,
                        "expect_ok": arts_ok, "file": str(d / "verdict.json"),
                        "workspace": evidence, "test_audit": audit, "ended": v["ended"],
-                       "baseline_comparison": comparison, "scope_ok": scope_ok}
+                       "baseline_comparison": comparison, "scope_ok": scope_ok, "operation": v["operation"], "logs": v["logs"]}
+    (meta.get("quality_uncertain") or {}).pop("verify", None)
     current = load_meta(d)
     if current.get("state") == "canceled":
         meta.update(state="canceled", outcome="canceled", settled=current.get("settled"))
@@ -1728,7 +1796,7 @@ def cmd_verify(a) -> int:
                          and saved.get("expect", []) == meta.get("expect", [])
                          and (meta.get("verdict") or {}).get("verdict") == "pass"
                          and meta.get("state") == "verified"
-                         and not meta.get("verification_pid")
+                         and not meta.get("verification_pid") and not (meta.get("quality_uncertain") or {}).get("verify")
                          and linked_gate(h, d, meta)[0])
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             valid, error = False, str(exc)
@@ -1757,12 +1825,149 @@ def cmd_verify(a) -> int:
         if queued:
             with file_lock(d / "job.lock"):
                 current = load_meta(d)
-                if current.get("verification_pid") == os.getpid():
+                if current.get("verification_pid") == os.getpid() and not current.get("verification_pending"):
                     current.pop("verification_pid", None)
                     save_meta(d, current)
     print(json.dumps({"job": a.job, **{k: v[k] for k in ("verdict", "exit", "expect_ok")},
                       "file": str(d / "verdict.json")}, ensure_ascii=False))
     return 0 if v["verdict"] == "pass" else 1
+
+
+def quality_status(h: Path, d: Path, meta: dict, kind: str) -> dict:
+    key = "verification_pending" if kind == "verify" else "review_pending"
+    pending = meta.get(key)
+    if not pending and not (kind == "verify" and meta.get("verification_pid")):
+        return {"kind": kind, "state": "none"}
+    pending = pending or {"pid": meta["verification_pid"], "round": len(meta.get("rounds") or []),
+                          "logs": str(d / "verify-logs")}
+    result = {"kind": kind, "pending": pending, "state": "unknown", "reason": None}
+    if not isinstance(pending, dict):
+        result["reason"] = "invalid completion intent"
+        return result
+    child_gone = False
+    try:
+        if pending.get("id"):
+            logs = quality_logs(d, pending)
+            if logs.name != pending["id"] or bounded_json(logs / "operation.json", 1048576) != pending:
+                raise ValueError("completion intent does not match its immutable operation record")
+        supervisor = identity_state(pending.get("pid"), pending.get("process_started"))
+        if supervisor in ("active", "unknown"):
+            result.update(state="active" if supervisor == "active" else "unknown", reason="supervisor is live or its identity is unconfirmed")
+            return result
+        logs = quality_logs(d, pending)
+        result["logs"] = str(logs)
+        process_path = logs / "process.json"
+        execution_path = logs / "execution.json"
+        process = bounded_json(process_path, 1048576) if process_path.exists() else bounded_json(execution_path, 1048576) if execution_path.exists() else {}
+        result["process"] = process
+        child = action_process_state(process)
+        if child in ("active", "unknown") and process.get("state") != "starting":
+            if not process and pending.get("id") and (logs / "operation.json").exists() and not (logs / "launch.json").exists():
+                child = "gone"  # New protocol never launches before publishing launch.json.
+            else:
+                result.update(state="orphan_active" if child == "active" else "unknown", reason="child or process group is still live or unconfirmed")
+                return result
+        child_gone = True
+        if pending.get("round") != len(meta.get("rounds") or []):
+            result.update(state="interrupted", reason="operation belongs to another round; no receipt may be promoted")
+            return result
+        receipt_path = logs / ("verdict.json" if kind == "verify" else "review.json")
+        receipt = bounded_json(receipt_path, 1048576) if receipt_path.exists() else None
+        if receipt:
+            required = {"verdict", "round", "operation", "logs", "workspace", "exit"}
+            required.update(("cmd", "expect", "expect_ok", "test_audit", "baseline_comparison", "scope_ok", "process_exit", "timed_out", "canceled", "linked_jobs_ok") if kind == "verify" else ("agent", "session", "secs", "error"))
+            if not isinstance(receipt, dict) or not required <= receipt.keys() or type(receipt["exit"]) is not int or type(receipt["round"]) is not int or receipt["verdict"] not in ("pass", "fail", "error", "unknown"):
+                raise ValueError("invalid completion receipt")
+        if receipt and pending.get("id") == receipt.get("operation") and receipt.get("round") == pending["round"]:
+            actual = bounded_json(logs / ("gate-result.json" if kind == "verify" else "execution.json"), 1048576)
+            observed = actual.get("process_exit") if kind == "verify" else actual.get("exit")
+            matching_exit = (actual.get("exit") == receipt.get("exit") and type(actual.get("exit")) is int
+                             and process.get("state") == "exited" and type(process.get("exit")) is int and process["exit"] == observed)
+            current = workspace_evidence(meta["cwd"], h, receipt.get("expect") or meta.get("expect") or [])
+            valid = receipt.get("workspace") == current and receipt.get("logs") == str(logs) and matching_exit
+            if kind == "verify":
+                valid = valid and receipt.get("cmd") == pending.get("cmd") and receipt.get("expect") == pending.get("expect") and actual.get("cmd") == receipt.get("cmd")
+                if receipt["verdict"] == "pass":
+                    audit = receipt["test_audit"] or {}
+                    valid = valid and (receipt["exit"] == 0 or (receipt.get("preexisting_accepted") is True and (receipt["baseline_comparison"] or {}).get("classification") == "preexisting"))
+                    valid = valid and receipt["expect_ok"] is True and receipt["scope_ok"] is True and receipt["linked_jobs_ok"] is True and not receipt["timed_out"] and not receipt["canceled"]
+                    valid = valid and (not audit.get("warnings") or (pending.get("allow_test_changes") and receipt.get("test_changes_approved") is True)) and linked_gate(h, d, meta)[0]
+            else:
+                valid = valid and current == pending.get("workspace") and actual.get("state") == "exited" and (logs / "review.md").is_file()
+                if receipt["verdict"] == "pass":
+                    valid = valid and actual["exit"] == 0 and not actual.get("error") and not receipt["error"]
+            if valid:
+                result.update(state="ready_commit", receipt=receipt, reason="completed receipt still matches this operation and workspace")
+                return result
+        result.update(state="interrupted", reason="no complete current receipt; inspect logs and acknowledge before clearing")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
+        result.update(state="interrupted" if child_gone else "unknown", reason=str(error))
+    return result
+
+
+def recover_quality(h: Path, d: Path, apply=False, acknowledge=False) -> dict:
+    """Reconcile evidence only: never execute a gate, reviewer or worker."""
+    actions = []
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        for kind, key in (("verify", "verification_pending"), ("review", "review_pending")):
+            status = quality_status(h, d, meta, kind)
+            actions.append(status)
+            if not apply or status["state"] not in ("ready_commit", "interrupted"):
+                continue
+            pending, logs = status["pending"], Path(status["logs"])
+            if status["state"] == "interrupted" and not acknowledge:
+                status["requires_acknowledgement"] = True
+                continue
+            if meta.get("state") in ("queued", "running"):
+                status.update(state="unknown", reason="worker still active; completion recovery cannot change it")
+                continue
+            # An exec helper delayed before its first write must not run after recovery.
+            with file_lock(logs / "launch.lock"):
+                process = load_json(logs / "process.json") or {}
+                if process.get("state") == "starting":
+                    process.update(state="not_started", ended=now(), recovery="abandoned before exec")
+                    write_atomic(logs / "process.json", canonical(process))
+                elif process and action_process_state(process) in ("active", "unknown"):
+                    status.update(state="unknown", reason="child became live during recovery")
+                    continue
+            if status["state"] == "ready_commit":
+                if kind == "verify":
+                    publish_verdict(h, d, meta, status["receipt"])
+                else:
+                    publish_review(h, d, meta, status["receipt"], (logs / "review.md").read_text())
+                status["recovered"] = "receipt_committed"
+            else:
+                meta.setdefault("quality_uncertain", {})[kind] = {"round": pending.get("round"), "logs": str(logs), "reason": status["reason"], "at": now()}
+                if kind == "verify":
+                    meta["verdict"] = {"verdict": "unknown", "round": pending.get("round"), "logs": str(logs), "error": "verification interrupted"}
+                    if meta.get("state") != "canceled":
+                        meta["state"] = "settled"
+                else:
+                    meta["review"] = {"verdict": "unknown", "round": pending.get("round"), "logs": str(logs), "error": "review interrupted"}
+                status["recovered"] = "interruption_recorded"
+            meta.pop(key, None)
+            if kind == "verify":
+                meta.pop("verification_pid", None)
+            meta["confirmation"] = None
+            write_atomic(logs / "recovery.json", canonical({"at": now(), "kind": kind, "state": status["recovered"], "pending": pending}))
+            save_meta(d, meta)
+            registry(h, "quality_recovered", meta, kind=kind, action=status["recovered"], round=pending.get("round"))
+    result = {"job": meta["job"], "apply_requested": apply, "applied": any(row.get("recovered") for row in actions),
+              "actions": actions, "uncertain": meta.get("quality_uncertain") or {}}
+    if any(row.get("recovered") == "receipt_committed" for row in actions):
+        try:
+            result["notification_delivered"] = emit_notice(h, d, meta)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            result["notification_error"] = str(error)
+    return result
+
+
+def cmd_recover(a) -> int:
+    h = home(a)
+    result = recover_quality(h, job_dir(h, a.job), a.apply, a.ack_uncertain)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 3 if any((row["state"] in ("unknown", "orphan_active", "interrupted") or (a.apply and row["state"] == "active")) and not row.get("recovered") for row in result["actions"]) else 0
 
 
 # ---------------------------------------------------------------- 通知
@@ -2298,6 +2503,11 @@ def cmd_continue(a) -> int:
             die("worker is already queued or running; wait or cancel before continuing")
         if meta.get("verification_pid") or meta.get("review_pending") or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
             die("execution or completion action is still active or uncertain; inspect it before continuing")
+        if meta.get("quality_uncertain") and not getattr(a, "ack_uncertain", False):
+            die("completion outcome is uncertain; inspect sw recover and explicitly acknowledge business retry")
+        if queue_action_alive(d, meta):
+            die("recorded completion process may still be active")
+        meta.pop("quality_uncertain", None)
         protect_linked_retry(h, d, meta, getattr(a, "ack_uncertain", False))
         sid = a.session_id or meta.get("session_id")
         if getattr(a, "pipeline_reason", None):
@@ -2492,6 +2702,8 @@ def cmd_result(a) -> int:
                   "execution": process_evidence(d, meta, n),
                   "verification": load_json(d / f"r{n}" / "verdict.json"),
                   "review": load_json(d / f"r{n}" / "review.json"),
+                  "quality": {"directory": str(d / f"r{n}" / "quality"),
+                              **({key: meta.get(key) for key in ("verification_pending", "review_pending", "quality_uncertain")} if n == len(meta.get("rounds") or []) else {})},
                   "jobs": observe_links(h, d, meta, n)}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -3027,7 +3239,7 @@ def reap_job(h: Path, d: Path, reason: str = "worker process is gone") -> dict |
     m = load_meta(d)
     if m.get("state") != "running":
         return None
-    if job_alive(m.get("pid")):
+    if any(job_alive(m.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
         return None
     rec = round_rec(m, len(m.get("rounds") or []) or 1)
     phase, last = last_round_activity(d)
@@ -3308,7 +3520,7 @@ def daemon_loop(h: Path, name: str, options: dict, instance=None) -> int:
                     if name == "agent":
                         agent_tick(h)
                     else:
-                        if patrol_tick(h, options["stall"]):
+                        if any(row.get("active", True) for row in patrol_tick(h, options["stall"])):
                             idle_since = time.monotonic()
                         elif time.monotonic() - idle_since >= 3600:
                             append_jsonl(h / "patrol.jsonl", {"ts": now(), "event": "exit_idle"})
@@ -3424,6 +3636,26 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
             m = load_meta(d)
         except SystemExit:
             continue
+        if m.get("verification_pid") or m.get("review_pending"):
+            checks = [quality_status(h, d, m, kind) for kind in ("verify", "review")]
+            if any(check["state"] == "ready_commit" for check in checks):
+                recovered = recover_quality(h, d, apply=True)
+                checks = recovered["actions"]
+            for check in checks:
+                if check["state"] in ("unknown", "interrupted", "orphan_active") and not check.get("recovered"):
+                    pending = check.get("pending") or {}
+                    identity = [m["job"], check["kind"], pending.get("round"), pending.get("id") or pending.get("logs")]
+                    put_notice(h, {"id": hashlib.sha256(canonical(identity).encode()).hexdigest()[:24],
+                                   "ts": now(), "kind": "quality_interrupted", "job": m["job"], "owner": m.get("owner"),
+                                   "round": pending.get("round"), "state": "completion_uncertain", "outcome": "unknown", "verdict": "unknown",
+                                   "job_dir": str(d), "template": {"followup": f"[worker {m['job']}] 验收/审查需要检查；先运行 sw recover {m['job']}，确认子进程与日志，不要重复派发。"}})
+            rows.append({"ts": now(), "job": m["job"], "phase": "completion",
+                         "active": any(check["state"] in ("active", "unknown", "orphan_active") or (check.get("process") or {}).get("state") == "starting" for check in checks),
+                         "actions": [{key: check.get(key) for key in ("kind", "state", "reason", "logs", "recovered")} for check in checks]})
+            continue
+        if m.get("quality_uncertain"):
+            rows.append({"ts": now(), "job": m["job"], "phase": "completion_uncertain", "active": False, "details": m["quality_uncertain"]})
+            continue
         if m.get("state") not in ("running", "queued"):
             continue
         if m.get("state") == "running" and not job_alive(m.get("pid")):
@@ -3433,7 +3665,7 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
                 reaped = None
             if reaped:
                 rows.append({"ts": now(), **reaped, "reaped": True})
-            continue
+                continue
         idle = int(time.time() - _events_mtime(d))
         phase, last = last_round_activity(d)
         row = {"ts": now(), "job": m["job"], "owner": m.get("owner"), "state": m.get("state"),
@@ -4295,9 +4527,9 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
     with prompt_file.open("r", encoding="utf-8") as source, events.open("w", encoding="utf-8") as out, errors.open("w", encoding="utf-8") as err:
         proc = None
         try:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdin=source if stdin_arg is None else stdin_arg,
-                                    stdout=out, stderr=err, text=True, encoding="utf-8",
-                                    errors="replace", env=env_cap, start_new_session=os.name != "nt")
+            proc = tracked_launch(log_dir, cmd, cwd, stdin=source if stdin_arg is None else stdin_arg,
+                                  stdout=out, stderr=err, text=True, encoding="utf-8",
+                                  errors="replace", env=env_cap)
             meta.update(pid=proc.pid, pgid=proc.pid if os.name != "nt" else None,
                         process_started=process_started(proc.pid), state="running")
             write_atomic(log_dir / "execution.json", json.dumps(meta, ensure_ascii=False, indent=2))
@@ -4388,6 +4620,8 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
         stderr = stream.read().decode("utf-8", errors="replace")
     error = error or (f"process exited {code}" if code else None) or ("empty response" if not text.strip() else None)
     meta.update(state="exited", exit=code, error=error, ended=now())
+    if proc is not None:
+        finish_tracked(log_dir, code)
     write_atomic(log_dir / "execution.json", json.dumps(meta, ensure_ascii=False, indent=2))
     return {"text": text, "session": session, "error": error, "code": code,
             "stderr": stderr, "secs": int(time.monotonic() - started), "logs": str(log_dir)}
@@ -4448,7 +4682,7 @@ def cmd_review(a) -> int:
             "   注意：若目录不是 git 仓库，就直接审查目录内文件与目标是否匹配，不要仅因为没有 .git 就判 FAIL。\n"
             "输出 Markdown，不超过 120 行。"
         )
-    log_dir = d / ("review-" + uuid.uuid4().hex[:8])
+    log_dir = attempt_dir(d, m, "review")
     with (file_lock(queue_dir(h) / "queue.lock") if m.get("queue") else nullcontext()), file_lock(d / "job.lock"):
         current = load_meta(d)
         if len(current.get("rounds") or []) != reviewed_round or current.get("state") in ("queued", "running") or current.get("verification_pid"):
@@ -4460,7 +4694,10 @@ def cmd_review(a) -> int:
             die("previous review is uncertain; inspect its logs, then pass --ack-uncertain")
         if m.get("queue"):
             queue_check_capacity(h, a.job)
-        current["review_pending"] = {"pid": os.getpid(), "round": reviewed_round, "logs": str(log_dir), "started": now()}
+        current["review_pending"] = {"kind": "review", "id": log_dir.name, "pid": os.getpid(),
+                                     "process_started": process_started(os.getpid()), "round": reviewed_round,
+                                     "logs": str(log_dir), "started": now(), "workspace": reviewed_workspace}
+        write_atomic(log_dir / "operation.json", canonical(current["review_pending"]))
         save_meta(d, current)
     res = run_agent_capture(agent, m["cwd"], prompt, model=a.model, effort=a.effort,
                             provider=getattr(a, "provider", None) or (m.get("provider") if agent == "dsh" else None),
@@ -4488,21 +4725,31 @@ def cmd_review(a) -> int:
                 save_meta(d, current)
             registry(h, "review_discarded", m, agent=agent, verdict="stale")
             die("worker round changed during review; old review was retained in its capture log", 1)
-        write_atomic(d / "review.md", body)
-        current.pop("review_pending", None)
-        current["review"] = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
-                              "session": res["session"], "secs": res["secs"],
-                              "round": reviewed_round, "workspace": reviewed_workspace, "logs": res["logs"]}
-        if reviewed_round:
-            (d / f"r{reviewed_round}").mkdir(exist_ok=True)
-            write_atomic(d / f"r{reviewed_round}" / "review.json", json.dumps(current["review"], ensure_ascii=False, indent=2))
-            write_atomic(d / f"r{reviewed_round}" / "review.md", body)
-        save_meta(d, current)
-        registry(h, "review", current, agent=agent, verdict=verdict)
+        review = {"agent": agent, "verdict": verdict, "file": str(d / "review.md"),
+                  "session": res["session"], "secs": res["secs"], "exit": res["code"], "error": res["error"],
+                  "round": reviewed_round, "workspace": reviewed_workspace, "logs": res["logs"], "operation": log_dir.name}
+        publish_review(h, d, current, review, body)
     print(json.dumps({"job": m["job"], "agent": agent, "verdict": verdict,
                       "file": str(d / "review.md"), "secs": res["secs"],
                       "session": res["session"], "error": res["error"]}, ensure_ascii=False))
     return 0 if verdict == "pass" else 1
+
+
+def publish_review(h: Path, d: Path, current: dict, review: dict, body: str):
+    logs = quality_logs(d, review)
+    write_atomic(logs / "review.md", body)
+    write_atomic(logs / "review.json", canonical(review))
+    write_atomic(d / "review.md", body)
+    current.pop("review_pending", None)
+    (current.get("quality_uncertain") or {}).pop("review", None)
+    current["review"] = review
+    if review["round"]:
+        history = d / ("r" + str(review["round"]))
+        history.mkdir(exist_ok=True)
+        write_atomic(history / "review.json", canonical(review))
+        write_atomic(history / "review.md", body)
+    save_meta(d, current)
+    registry(h, "review", current, agent=review["agent"], verdict=review["verdict"])
 
 
 def cmd_plan(a) -> int:
@@ -4596,6 +4843,9 @@ def _continue_job(h: Path, job: str, message: str, reason: str) -> bool:
     if m.get("rounds") and any(link["required"] for link in links_for(d, len(m["rounds"]))):
         registry(h, "pipeline_skip", m, reason="linked jobs require explicit retry inspection")
         return False
+    if m.get("quality_uncertain") or m.get("verification_pending") or m.get("review_pending"):
+        registry(h, "pipeline_skip", m, reason="completion needs recovery; no automatic business retry")
+        return False
     if m.get("state") in ("queued", "running", "canceled") or m.get("retired"):
         registry(h, "pipeline_skip", m, reason=f"{reason}: worker is active or canceled")
         return False
@@ -4632,7 +4882,7 @@ def fallback_job(h: Path, d: Path, m: dict) -> bool:
     """codex 额度耗尽时自动用 qwen 额度重派（同一个任务书/gate/cwd）。"""
     if m.get("rounds") and any(link["required"] for link in links_for(d, len(m["rounds"]))):
         return False
-    if m.get("fellback") or m.get("queue"):
+    if m.get("fellback") or m.get("queue") or m.get("quality_uncertain") or m.get("verification_pending") or m.get("review_pending"):
         return False
     job = m["job"]
     task = m.get("task") or ""
@@ -4668,6 +4918,9 @@ def handle_event(h: Path, ev: dict, cfg: dict) -> None:
     if not (d / "meta.json").exists():
         return
     m = load_meta(d)
+    if m.get("quality_uncertain") or m.get("verification_pending") or m.get("review_pending"):
+        registry(h, "pipeline_skip", m, reason="completion recovery needs explicit inspection")
+        return
     if ev.get("round") is not None and ev["round"] != len(m.get("rounds") or []):
         return
     if m.get("state") == "canceled":
@@ -4872,7 +5125,7 @@ def cmd_prune(a) -> int:
             with notice_store(h) as db:
                 if db.execute("SELECT 1 FROM notices WHERE job=? AND read=0 LIMIT 1", (meta.get("job"),)).fetchone():
                     continue
-            if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
+            if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or meta.get("quality_uncertain") or meta.get("verification_pending") or \
                     meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")) or queue_action_alive(d, meta) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
             if meta.get("rounds") and any(link["state"] not in ("complete", "failed") for link in observe_links(h, d, meta)):
@@ -5166,25 +5419,74 @@ def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
     return "complete", ""
 
 
+def quality_logs(d: Path, pending: dict) -> Path:
+    path = Path(pending["logs"])
+    if path != path.resolve() or d not in path.parents:
+        raise ValueError("quality log path is redirected or outside the job")
+    relative = path.relative_to(d).parts
+    if len(relative) == 1 and (relative[0] in ("verify-logs", "baseline-gate", "integration-verify") or re.fullmatch(r"review-[a-f0-9]+", relative[0])):
+        return path  # Legacy review capture.
+    if len(relative) == 3 and re.fullmatch(r"r\d+", relative[0]) and relative[1] == "quality" and re.fullmatch(r"(?:verify|review|baseline|integration)-[A-Za-z0-9_-]+", relative[2]):
+        return path
+    raise ValueError("unrecognized quality log path")
+
+
+def identity_state(pid, expected=None) -> str:
+    if type(pid) is not int or pid <= 0:
+        return "unknown"
+    if not service_alive(pid):
+        return "gone"
+    actual = process_started(pid)
+    if not expected or not actual:
+        return "unknown"
+    return "active" if actual == expected else "gone"
+
+
+def action_process_state(process: dict) -> str:
+    if not isinstance(process, dict):
+        return "unknown"
+    pid = process.get("pid")
+    if pid:
+        state = identity_state(pid, process.get("process_started"))
+        if state in ("active", "unknown"):
+            return state
+        if service_alive(pid):
+            return "gone"  # Verified reuse: never borrow that unrelated process/group.
+        if os.name != "nt" and process.get("pgid") == pid:
+            try:
+                os.killpg(pid, 0)
+                return "active"  # The leader exited but a gate descendant is still running.
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return "unknown"
+        return "gone"
+    return "gone" if process.get("state") in ("exited", "not_started") else "unknown"
+
+
 def queue_action_alive(d: Path, meta: dict) -> bool:
     paths = [d / "baseline-gate" / "process.json", d / "verify-logs" / "process.json"]
-    logs = (meta.get("review_pending") or {}).get("logs")
-    if logs:
-        path = Path(logs)
-        if path.parent != d or not path.name.startswith("review-"):
-            return True  # 无法安全解释的恢复路径，保守阻止新的副作用。
-        paths.append(path / "execution.json")
-    for path in paths:
-        process = load_json(path) or {}
-        if process.get("state") == "running" and job_alive(process.get("pid")):
-            expected = process.get("process_started")
-            if not expected or process_started(process["pid"]) == expected:
+    try:
+        for candidate in (meta.get("verification_pending"), meta.get("review_pending"), meta.get("review"),
+                          load_json(d / "baseline-verdict.json"), load_json(d / "verdict.json"),
+                          (load_json(d / "integration.json") or {}).get("verification")):
+            if candidate and candidate.get("logs"):
+                logs = quality_logs(d, candidate)
+                paths.append(logs / ("process.json" if (logs / "process.json").exists() else "execution.json"))
+        for path in paths:
+            if path.exists() and action_process_state(bounded_json(path, 1048576)) in ("active", "unknown"):
                 return True
-    return False
+        return False
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return True
 
 
 def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
     queue = meta["queue"]
+    if meta.get("quality_uncertain"):
+        return "uncertain", "completion outcome is unknown; rerun gate/review explicitly or acknowledge business retry"
+    if not meta.get("verification_pid") and not meta.get("review_pending") and queue_action_alive(h / "jobs" / meta["job"], meta):
+        return "uncertain", "a completion process/group may still be alive; inspect recovery before retrying"
     if meta.get("verification_pid") and not job_alive(meta["verification_pid"]):
         return "uncertain", "verification supervisor disappeared; inspect process.json before retrying"
     if meta.get("review_pending"):
@@ -5257,6 +5559,8 @@ def queue_requeue(h: Path, d: Path, meta: dict, message=None, session_id=None) -
         meta["task"] = message
     if session_id:
         meta["session_id"] = session_id
+    meta.pop("quality_uncertain", None)
+    meta.pop("verification_pending", None)
     meta["queue"]["admission"] = "pending"
     meta["queue"]["sequence"] = queue_sequence(queue_dir(h))
     save_meta(d, meta)
@@ -5954,7 +6258,7 @@ def cmd_confirm(a) -> int:
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
         receipt = load_json(d / "verdict.json") or {}
-        if meta.get("state") != "verified" or meta.get("verification_pid") or job_alive(meta.get("watcher_pid")) or meta.get("review_pending") or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
+        if meta.get("quality_uncertain") or meta.get("state") != "verified" or meta.get("verification_pid") or job_alive(meta.get("watcher_pid")) or meta.get("review_pending") or (meta.get("review") or {}).get("verdict") in ("fail", "error") or (meta.get("verdict") or {}).get("verdict") != "pass":
             die("confirmation requires passing verification and no failed review")
         if (meta.get("queue") or {}).get("require_review") and (meta.get("review") or {}).get("verdict") != "pass":
             die("queue contract requires passing review before confirmation")
@@ -6124,6 +6428,9 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--quiet", action="store_true", help="不把 worker 的实时动静打到 stdout")
     work_options(sp)
 
+    sp = add("_exec", cmd_exec, "(内部) 先记录身份再执行命令")
+    sp.add_argument("--logs", required=True)
+
     sp = add("_run", cmd__run, "(内部) 启动器：跑一轮 headless")
     sp.add_argument("--job", required=True)
     sp.add_argument("--round", type=int, required=True)
@@ -6185,6 +6492,11 @@ def main(argv: list[str]) -> int:
     sp.add_argument("job")
     sp.add_argument("message")
     sp.add_argument("--session-id", default=None)
+
+    sp = add("recover", cmd_recover, "检查验收/审查中断；只恢复凭据，不运行任务")
+    sp.add_argument("job")
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--ack-uncertain", action="store_true")
 
     sp = add("verify", cmd_verify, "验收：复跑测试/检查产物")
     sp.add_argument("job")
