@@ -8,7 +8,7 @@
     dsh job Registry      -> $SW_HOME/registry.jsonl + $SW_HOME/jobs/<job>/meta.json
     独立 dsh headless 进程 -> `dsh --profile headless --json ...`
     JSON 输出与会话日志    -> jobs/<job>/r<N>/events.jsonl + dsh 自己的 session 日志
-    进程结束 -> settled   -> watcher 写 settle 事件 + notices/<owner>.jsonl
+    进程结束 -> settled   -> watcher 写 settle 事件 + outbox 待投递 + notices/index.sqlite3
     tool-jobs 完成通知     -> `sw inbox` / `sw wait`
     验收失败用 session ID 续跑 -> `sw continue <job> "<修正要求>"`
     复跑测试、检查产物     -> `sw verify`（gate）
@@ -34,6 +34,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import shlex
 import stat
 import statistics
@@ -158,14 +159,24 @@ def read_jsonl(p: Path) -> list[dict]:
 def strict_jsonl(p: Path):
     if not p.exists():
         return
-    with p.open("rb") as stream:
+    descriptor = os.open(str(p), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("JSONL source must be a regular file: " + str(p))
+        def unique(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSONL field: " + key)
+                result[key] = value
+            return result
         while True:
             line = stream.readline(1024 * 1024 + 1)
             if not line:
                 return
             if len(line) > 1024 * 1024 or not line.endswith(b"\n"):
                 raise ValueError("incomplete or oversized JSONL prevents maintenance: " + str(p))
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique)
             if not isinstance(row, dict):
                 raise ValueError("invalid JSONL object prevents maintenance: " + str(p))
             yield row
@@ -1749,6 +1760,231 @@ def notice_path(h: Path, owner: str) -> Path:
     return h / "notices" / f"{safe}.jsonl"
 
 
+NOTICE_MAX_BYTES = 1024 * 1024
+
+
+def notice_identity(row: dict) -> str:
+    return canonical({key: row.get(key) for key in ("owner", "job", "kind", "round", "state", "outcome", "verdict", "review")})
+
+
+def notice_record(row: dict, fallback="main") -> dict:
+    if not isinstance(row, dict):
+        raise ValueError("notice must be an object")
+    row = dict(row)
+    if row.get("owner") is not None and not isinstance(row["owner"], str):
+        raise ValueError("notice owner must be a string")
+    if row.get("id") is not None and not isinstance(row["id"], str):
+        raise ValueError("notice ID must be a string")
+    row["owner"] = row.get("owner") or fallback
+    short_text(row["owner"], 512)
+    if row.get("job") is not None:
+        short_text(row["job"], 512)
+    if row.get("read") is not None and type(row["read"]) is not bool:
+        raise ValueError("notice read flag must be boolean")
+    row["read"] = bool(row.get("read"))
+    if not row.get("id"):
+        row["id"] = "legacy-" + hashlib.sha256(canonical({k: v for k, v in row.items() if k not in ("read", "read_at")}).encode()).hexdigest()[:24]
+    short_text(row["id"], 256)
+    if len(canonical(row).encode()) > NOTICE_MAX_BYTES:
+        raise ValueError("notice exceeds 1 MiB")
+    if row.get("ts") is not None:
+        short_text(row["ts"], 64)
+    if row.get("kind") is not None:
+        short_text(row["kind"], 128)
+    templates = row.get("template") or {}
+    if not isinstance(templates, dict):
+        raise ValueError("invalid notice templates")
+    for mode in ("followup", "inject"):
+        if mode in templates and not isinstance(templates[mode], str):
+            raise ValueError("invalid notice message")
+    return row
+
+
+def notice_epoch(value):
+    try:
+        date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return date.timestamp() if date.tzinfo is not None else None
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def notice_insert(db, row: dict, fallback="main") -> bool:
+    row = notice_record(row, fallback)
+    existing = db.execute("SELECT identity,read FROM notices WHERE owner=? AND id=?", (row["owner"], row["id"])).fetchone()
+    identity = notice_identity(row)
+    if existing:
+        if existing[0] != identity:
+            raise ValueError("notice ID conflict for owner: " + row["id"])
+        if row["read"] and not existing[1]:
+            db.execute("UPDATE notices SET read=1,read_at=? WHERE owner=? AND id=?", (now(), row["owner"], row["id"]))
+        return False
+    text = canonical(row)
+    templates = row.get("template") or {}
+    db.execute("""INSERT INTO notices(owner,id,job,kind,ts,ts_epoch,read,read_at,identity,payload,payload_sha,followup,inject)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (row["owner"], row["id"], row.get("job"), row.get("kind"), row.get("ts"), notice_epoch(row.get("ts")),
+                int(row["read"]), now() if row["read"] else None, identity, text, hashlib.sha256(text.encode()).hexdigest(),
+                int(bool(templates.get("followup"))), int(bool(templates.get("inject")))))
+    return True
+
+
+@contextmanager
+def notice_store(h: Path):
+    """Transactional authoritative inbox; legacy files are imported, never erased."""
+    directory = h / "notices"
+    directory.mkdir(exist_ok=True)
+    with file_lock(directory / "store.lock"):
+        path, marker = directory / "index.sqlite3", directory / "store.json"
+        if marker.exists() and not path.is_file():
+            raise ValueError("notification database missing; restore a verified backup, do not reset the inbox")
+        db = sqlite3.connect(str(path), timeout=10)
+        try:
+            os.chmod(path, 0o600)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA busy_timeout=10000")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not tables:
+                if marker.exists():
+                    raise ValueError("notification schema missing; recovery required")
+                db.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                    CREATE TABLE notices(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,id TEXT NOT NULL,
+                        job TEXT,kind TEXT,ts TEXT,ts_epoch REAL,read INTEGER NOT NULL,read_at TEXT,identity TEXT NOT NULL,
+                        payload TEXT,packed BLOB,payload_sha TEXT NOT NULL,followup INTEGER NOT NULL,inject INTEGER NOT NULL,
+                        UNIQUE(owner,id));
+                    CREATE INDEX owner_unread ON notices(owner,read,seq);
+                    CREATE INDEX unread_job ON notices(job) WHERE read=0;
+                    CREATE INDEX recent_kind ON notices(owner,job,kind,ts_epoch);
+                    CREATE INDEX retention ON notices(read,ts_epoch,seq);
+                    CREATE TABLE imports(file TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,sha256 TEXT NOT NULL);
+                    INSERT INTO meta VALUES('schema','1');
+                """)
+                db.execute("INSERT INTO meta VALUES('id',?)", (uuid.uuid4().hex,))
+                db.commit()
+            metadata = dict(db.execute("SELECT key,value FROM meta"))
+            if metadata.get("schema") != "1" or not re.fullmatch(r"[a-f0-9]{32}", metadata.get("id", "")):
+                raise ValueError("unsupported or incomplete notification schema")
+            if marker.exists():
+                saved = bounded_json(marker, 4096)
+                if saved != {"v": 1, "id": metadata["id"]}:
+                    raise ValueError("notification database identity changed; recovery required")
+            else:
+                write_atomic(marker, canonical({"v": 1, "id": metadata["id"]}))
+            db.execute("CREATE INDEX IF NOT EXISTS owner_sequence ON notices(owner,seq)")
+            db.execute("BEGIN IMMEDIATE")
+            for source in sorted(directory.glob("*.jsonl")):
+                with file_lock(source.with_suffix(".lock")):
+                    info = source.stat()
+                    fingerprint = canonical([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+                    previous = db.execute("SELECT fingerprint FROM imports WHERE file=?", (source.name,)).fetchone()
+                    if previous and previous[0] == fingerprint:
+                        continue
+                    for row in strict_jsonl(source):
+                        notice_insert(db, row, source.stem)
+                    after = source.stat()
+                    if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                        raise ValueError("legacy notice source changed during import")
+                    db.execute("INSERT OR REPLACE INTO imports VALUES(?,?,?)", (source.name, fingerprint, content_sha(source)))
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+
+def put_notice(h: Path, row: dict, window=None) -> bool:
+    row = notice_record(row)
+    with notice_store(h) as db:
+        if window is not None and db.execute("SELECT 1 FROM notices WHERE owner=? AND job=? AND kind=? AND (ts_epoch>? OR ts_epoch IS NULL) LIMIT 1",
+                    (row["owner"], row.get("job"), row.get("kind"), time.time() - window)).fetchone():
+            return False
+        return notice_insert(db, row)
+
+
+def notice_payload(row) -> dict:
+    text = row["payload"]
+    if text is None and row["packed"] is not None:
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(row["packed"]), mode="rb") as stream:
+                raw = stream.read(NOTICE_MAX_BYTES + 1)
+            if len(raw) > NOTICE_MAX_BYTES:
+                raise ValueError("compressed notice exceeds size limit")
+            text = raw.decode("utf-8")
+        except (OSError, EOFError, UnicodeError) as error:
+            raise ValueError("compressed notification is damaged") from error
+    if text is None:
+        value = {"id": row["id"], "owner": row["owner"], "job": row["job"], "kind": row["kind"], "ts": row["ts"], "compacted": True}
+        value.update(json.loads(row["identity"]))
+    else:
+        if hashlib.sha256(text.encode()).hexdigest() != row["payload_sha"]:
+            raise ValueError("notification payload integrity check failed")
+        value = json.loads(text)
+        if value.get("id") != row["id"] or value.get("owner") != row["owner"] or notice_identity(value) != row["identity"]:
+            raise ValueError("notification identity does not match its stored payload")
+    value.update(read=bool(row["read"]), seq=row["seq"], read_at=row["read_at"])
+    return value
+
+
+def notice_page(h: Path, owner: str, cursor=None, limit=100, mode=None, all_=False, ack=False, ack_ids=(), peek=False) -> dict:
+    if not 1 <= limit <= 500 or len(ack_ids) > 500:
+        raise ValueError("notice limit and acknowledgement batch must be 1..500")
+    short_text(owner, 512)
+    signature = hashlib.sha256(canonical([owner, mode, all_]).encode()).hexdigest()[:16]
+    with notice_store(h) as db:
+        store_id = db.execute("SELECT value FROM meta WHERE key='id'").fetchone()[0]
+        high = db.execute("SELECT COALESCE(MAX(seq),0) FROM notices").fetchone()[0]
+        position, ceiling = 0, high
+        if cursor:
+            match = re.fullmatch(r"([a-f0-9]{32}):([0-9]{1,19}):([0-9]{1,19}):([a-f0-9]{16})", cursor)
+            if not match or match[1] != store_id or match[4] != signature:
+                raise ValueError("notification cursor is invalid, expired or belongs to another filter")
+            position, ceiling = int(match[2]), int(match[3])
+            if not 0 <= position <= ceiling <= high:
+                raise ValueError("notification snapshot is no longer available")
+        where, params = "owner=? AND seq>? AND seq<=?", [owner, position, ceiling]
+        if not all_:
+            where += " AND read=0"
+        if mode:
+            if mode not in ("followup", "inject"):
+                raise ValueError("invalid notification mode")
+            where += " AND " + mode + "=1"
+        rows, used = [], 0
+        for row in db.execute("SELECT * FROM notices WHERE " + where + " ORDER BY seq LIMIT ?", (*params, limit)):
+            payload = notice_payload(row)
+            size = len(canonical(payload).encode())
+            if rows and used + size > 2 * 1024 * 1024:
+                break
+            rows.append(payload); used += size; position = row["seq"]
+        requested = set(ack_ids)
+        if requested:
+            placeholders = ",".join("?" for _ in requested)
+            found = {r[0] for r in db.execute("SELECT id FROM notices WHERE owner=? AND id IN (" + placeholders + ")", (owner, *requested))}
+            if found != requested:
+                raise ValueError("unknown notice ID for this owner")
+        selected = requested | ({row["id"] for row in rows} if ack else set())
+        if selected and not peek:
+            db.executemany("UPDATE notices SET read=1,read_at=COALESCE(read_at,?) WHERE owner=? AND id=?", [(now(), owner, identity_) for identity_ in selected])
+        has_more = bool(db.execute("SELECT 1 FROM notices WHERE " + where + " LIMIT 1", (owner, position, ceiling)).fetchone())
+        unread = db.execute("SELECT COUNT(*) FROM notices WHERE owner=? AND read=0", (owner,)).fetchone()[0]
+        items = []
+        for row in rows:
+            item = {key: row.get(key) for key in ("id", "seq", "round", "ts", "job", "kind", "outcome", "verdict", "state", "job_dir", "session_id", "read")}
+            if row.get("compacted"):
+                item["compacted"] = True
+            if mode:
+                item["message"] = (row.get("template") or {}).get(mode)
+            items.append(item)
+        return {"owner": owner, "count": len(items), "notices": items, "unread": unread,
+                "cursor": f"{store_id}:{position}:{ceiling}:{signature}", "has_more": has_more}
+
+
 def delivery_templates(meta: dict) -> dict:
     result = (meta.get("result") or {}).get("preview") or ""
     verdict = (meta.get("verdict") or {}).get("verdict") or "n/a"
@@ -1766,12 +2002,206 @@ def delivery_templates(meta: dict) -> dict:
     return {"followup": follow, "inject": inject}
 
 
+def notices_status(db) -> dict:
+    row = db.execute("""SELECT COUNT(*) AS total,COALESCE(SUM(read=0),0) AS unread,
+        COALESCE(SUM(packed IS NOT NULL),0) AS compressed,
+        COALESCE(SUM(payload IS NULL AND packed IS NULL),0) AS tombstones,
+        COALESCE(SUM(COALESCE(LENGTH(CAST(payload AS BLOB)),0)+COALESCE(LENGTH(packed),0)),0) AS body_bytes FROM notices""").fetchone()
+    return dict(row)
+
+
+def archive_legacy_notices(h: Path, db) -> list:
+    directory = h / "notices/legacy"
+    directory.mkdir(exist_ok=True)
+    archived = []
+    db.commit()  # The database must contain every source row before unlink.
+    for source in sorted((h / "notices").glob("*.jsonl")):
+        with file_lock(source.with_suffix(".lock")):
+            known = db.execute("SELECT sha256 FROM imports WHERE file=?", (source.name,)).fetchone()
+            if not known or content_sha(source) != known[0]:
+                raise ValueError("legacy notice file changed; retry import before archival")
+            name = hashlib.sha256(source.name.encode()).hexdigest()[:16] + "-" + known[0][:16] + ".jsonl.gz"
+            fd, temporary = tempfile.mkstemp(prefix="legacy-", dir=str(directory))
+            try:
+                with os.fdopen(fd, "wb") as out, source.open("rb") as data:
+                    with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as zipped:
+                        shutil.copyfileobj(data, zipped)
+                    out.flush(); os.fsync(out.fileno())
+                if content_sha(source) != known[0]:
+                    raise ValueError("legacy source changed during archival; original retained")
+                os.replace(temporary, directory / name)
+                source.unlink()
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            archived.append(str(directory / name))
+    return archived
+
+
+def notice_retention_rows(db, owner, cutoff, keep):
+    sql = "SELECT DISTINCT owner FROM notices WHERE read=1"
+    owners = db.execute(sql + (" AND owner=?" if owner else ""), (owner,) if owner else ())
+    for record in owners:
+        current = record[0]
+        where = "owner=? AND read=1 AND ts_epoch<=? AND (payload IS NOT NULL OR packed IS NOT NULL)"
+        parameters = [current, cutoff]
+        if keep:
+            boundary = db.execute("SELECT seq FROM notices WHERE owner=? AND read=1 ORDER BY seq DESC LIMIT 1 OFFSET ?", (current, keep - 1)).fetchone()
+            if boundary is None:
+                continue
+            where += " AND seq<?"; parameters.append(boundary[0])
+        yield from db.execute("SELECT * FROM notices WHERE " + where + " ORDER BY seq", parameters)
+
+
+def maintain_notices(h: Path, action="status", apply=False, days=7, keep=1000, prune_read=False,
+                     owner=None, archive_legacy=False, file=None, deep=False) -> dict:
+    if not math.isfinite(days) or days < 0 or keep < 0:
+        raise ValueError("notice days and keep must be nonnegative")
+    if owner is not None:
+        short_text(owner, 512)
+    if action == "flush":
+        return flush_notices(h)
+    with notice_store(h) as db:
+        result = {"action": action, "before": notices_status(db)}
+        if action == "check":
+            issues = [row[0] for row in db.execute("PRAGMA quick_check")]
+            if issues != ["ok"]:
+                raise ValueError("notification database integrity check failed")
+            if deep:
+                for row in db.execute("SELECT * FROM notices ORDER BY seq"):
+                    notice_payload(row)
+            result.update(integrity="ok", deep=deep)
+        elif action == "backup":
+            output = Path(file).expanduser().resolve() if file else h / "notices/backups" / (uuid.uuid4().hex + ".sqlite3")
+            if output.exists():
+                raise ValueError("notification backup destination already exists")
+            if output.parent == h / "notices" and output.suffix == ".jsonl":
+                raise ValueError("backup must not use a legacy notice filename")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix="notice-backup-", dir=str(output.parent))
+            os.close(fd)
+            try:
+                db.commit()
+                backup = sqlite3.connect(temporary)
+                try:
+                    db.backup(backup)
+                    if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise ValueError("notification backup failed integrity check")
+                    backup.commit()
+                finally:
+                    backup.close()
+                with open(temporary, "rb") as saved:
+                    os.fsync(saved.fileno())
+                os.link(temporary, output)  # Atomic, never overwrite another file.
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            result.update(file=str(output), integrity="ok")
+        elif action == "compact":
+            result["applied"] = apply
+            cutoff = time.time() - days * 86400
+            changed, protected, saved_bytes = 0, 0, 0
+            for row in notice_retention_rows(db, owner, cutoff, keep):
+                if notice_epoch(row["read_at"]) is None or notice_epoch(row["read_at"]) > cutoff:
+                    continue
+                if prune_read and row["job"] and (h / "jobs" / row["job"]).exists():
+                    protected += 1; continue
+                if not prune_read and row["payload"] is None:
+                    continue
+                notice_payload(row)  # Validate before dropping/compressing data.
+                if prune_read:
+                    packed = None
+                    saved_bytes += len(row["payload"].encode()) if row["payload"] is not None else len(row["packed"])
+                else:
+                    packed = gzip.compress(row["payload"].encode(), mtime=0)
+                    if len(packed) >= len(row["payload"].encode()):
+                        continue
+                    saved_bytes += len(row["payload"].encode()) - len(packed)
+                changed += 1
+                if apply:
+                    db.execute("UPDATE notices SET payload=NULL,packed=? WHERE seq=? AND read=1", (packed, row["seq"]))
+            result.update(selected=changed, protected=protected, body_bytes_saved=saved_bytes)
+            if apply:
+                db.commit()
+                if archive_legacy:
+                    result["legacy_archives"] = archive_legacy_notices(h, db)
+                if changed:
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    db.execute("VACUUM")
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            elif archive_legacy:
+                result["legacy_sources"] = [str(path) for path in sorted((h / "notices").glob("*.jsonl"))]
+        result["after"] = notices_status(db)
+        return result
+
+
+def cmd_notices(a) -> int:
+    h = home(a)
+    if a.owner is not None:
+        short_text(a.owner, 512)
+    if a.bg:
+        output = h / "notices" / ("maintenance-" + uuid.uuid4().hex + ".json")
+        argv = ["notices", a.action, "--days", str(a.days), "--keep", str(a.keep), "--out", str(output)]
+        for field in ("apply", "prune_read", "archive_legacy", "deep"):
+            if getattr(a, field):
+                argv.append("--" + field.replace("_", "-"))
+        for field in ("owner", "file"):
+            if getattr(a, field):
+                argv += ["--" + field, getattr(a, field)]
+        result = {"pid": _spawn_bg(h, argv, output.with_suffix(".log")), "file": str(output)}
+    else:
+        try:
+            result = maintain_notices(h, a.action, a.apply, a.days, a.keep, a.prune_read, a.owner, a.archive_legacy, a.file, a.deep)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            if a.out:
+                output = Path(a.out).expanduser()
+                output.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(output, canonical({"state": "error", "error": str(error), "requested_apply": a.apply, "ended": now()}))
+            raise
+        if a.out:
+            output = Path(a.out).expanduser()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(output, json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if a.action == "flush" and result.get("pending") else 0
+
+
 def job_hint(meta: dict) -> str:
     rounds = meta.get("rounds") or []
     return rounds[-1].get("dir", "") if rounds else ""
 
 
-def emit_notice(h: Path, d: Path, meta: dict) -> None:
+def pending_notice(d: Path) -> bool:
+    return any((d / "outbox").glob("*.json"))
+
+
+def flush_notices(h: Path, limit=100) -> dict:
+    delivered, errors, scanned = 0, [], 0
+    for directory in sorted((h / "jobs").iterdir()):
+        if not directory.is_dir() or not pending_notice(directory):
+            continue
+        with file_lock(directory / "job.lock"):
+            for path in sorted((directory / "outbox").glob("*.json")):
+                if scanned >= limit:
+                    return {"delivered": delivered, "pending": errors, "has_more": True}
+                scanned += 1
+                try:
+                    record = bounded_json(path, NOTICE_MAX_BYTES + 8192)
+                    fields(record, ("v", "notice"), ("error", "attempted_at"))
+                    if type(record["v"]) is not int or record["v"] != 1 or not isinstance(record["notice"], dict) or record["notice"].get("id") != path.stem:
+                        raise ValueError("invalid pending notice identity")
+                    put_notice(h, record["notice"])
+                    path.unlink()
+                    delivered += 1
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    errors.append({"job": directory.name, "id": path.stem, "error": str(error)})
+    return {"delivered": delivered, "pending": errors, "has_more": False}
+
+
+def emit_notice(h: Path, d: Path, meta: dict, _locked=False) -> bool:
+    if not _locked:
+        with file_lock(d / "job.lock"):
+            return emit_notice(h, d, meta, _locked=True)
     tpl = delivery_templates(meta)
     notice = {
         "ts": now(),
@@ -1790,11 +2220,19 @@ def emit_notice(h: Path, d: Path, meta: dict) -> None:
     }
     identity = {k: notice[k] for k in ("job", "owner", "round", "state", "outcome", "verdict", "review")}
     notice["id"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
-    path = notice_path(h, meta.get("owner") or "main")
-    with file_lock(path.with_suffix(".lock")):
-        if any(row.get("id") == notice["id"] for row in read_jsonl(path)):
-            return
-        append_jsonl(path, notice)
+    outbox = d / "outbox"
+    outbox.mkdir(exist_ok=True)
+    path = outbox / (notice["id"] + ".json")
+    record = {"v": 1, "notice": notice}
+    write_atomic(path, canonical(record))
+    try:
+        put_notice(h, notice)
+        path.unlink()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        record.update(error=str(error), attempted_at=now())
+        write_atomic(path, canonical(record))
+        return False
+    return True
 
 
 def cmd_suggest(a) -> int:
@@ -1807,27 +2245,9 @@ def cmd_suggest(a) -> int:
 def cmd_inbox(a) -> int:
     h = home(a)
     owner = a.owner or os.environ.get("DSH_SESSION_ID") or "main"
-    p = notice_path(h, owner)
-    with file_lock(p.with_suffix(".lock")):
-        rows = read_jsonl(p)
-        selected = [r for r in rows if r.get("owner", owner) == owner and (
-            not a.mode or (r.get("template") or {}).get(a.mode))]
-        unread = [r for r in selected if not r.get("read")]
-        ack_ids = set(getattr(a, "ack_id", None) or [])
-        if ack_ids - {r.get("id") for r in selected}:
-            die("unknown notice ID for this owner")
-        if (a.ack or ack_ids) and not a.peek:
-            for row in selected:
-                if a.ack or row.get("id") in ack_ids:
-                    row["read"] = True
-            write_atomic(p, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
-    out = []
-    for r in unread:
-        item = {k: r.get(k) for k in ("id", "round", "ts", "job", "outcome", "verdict", "state", "job_dir", "session_id")}
-        if a.mode:
-            item["message"] = (r.get("template") or {}).get(a.mode)
-        out.append(item)
-    print(json.dumps({"owner": owner, "count": len(out), "notices": out}, ensure_ascii=False, indent=2))
+    result = notice_page(h, owner, getattr(a, "cursor", None), getattr(a, "limit", 100), a.mode,
+                         getattr(a, "all", False), a.ack, getattr(a, "ack_id", None) or [], a.peek)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1836,12 +2256,13 @@ def cmd_notify(a) -> int:
     d = job_dir(h, a.job)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
-        emit_notice(h, d, meta)
+        stored = emit_notice(h, d, meta, _locked=True)
     tpl = delivery_templates(meta)
     print(json.dumps({"job": a.job, "mode": a.mode or "followup",
                       "target": a.target or meta.get("target"),
+                      "stored": stored, "pending": not stored,
                       "message": tpl[a.mode or "followup"]}, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if stored else 1
 
 
 # ---------------------------------------------------------------- 续跑
@@ -2256,6 +2677,7 @@ def summarize(d: Path, meta: dict) -> dict:
         "pinned": bool(meta.get("pinned")), "archived": bool(meta.get("archived")),
         "retired": bool(meta.get("retired")),
         "result_preview": (meta.get("result") or {}).get("preview"),
+        "notice_pending": pending_notice(d),
         "structured_result": {"round": n, "summary": report["report"]["summary"], "source": report["source"],
                               "file": str(d / f"r{n}" / "report.json")} if report else None,
         "dir": str(d),
@@ -2556,7 +2978,7 @@ def cmd_cancel(a) -> int:
         if worker_active:
             stop_worker(meta)
         registry(h, "cancel", meta)
-        emit_notice(h, d, meta)
+        emit_notice(h, d, meta, _locked=True)
     print(json.dumps({"job": a.job, "state": "canceled"}, ensure_ascii=False))
     return 0
 
@@ -2712,26 +3134,9 @@ def _events_mtime(d: Path) -> float:
 
 
 def _noticed_recently(h: Path, owner: str, job: str, kind: str, window: float) -> bool:
-    p = notice_path(h, owner or "main")
-    if not p.exists():
-        return False
-    cutoff = time.time() - window
-    try:
-        lines = p.read_text("utf-8", errors="replace").splitlines()[-80:]
-    except Exception:
-        return False
-    for line in reversed(lines):
-        try:
-            o = json.loads(line)
-        except Exception:
-            continue
-        if o.get("job") == job and o.get("kind") == kind:
-            try:
-                if datetime.fromisoformat(o["ts"]).timestamp() > cutoff:
-                    return True
-            except Exception:
-                return True
-    return False
+    with notice_store(h) as db:
+        return bool(db.execute("SELECT 1 FROM notices WHERE owner=? AND job=? AND kind=? AND (ts_epoch>? OR ts_epoch IS NULL) LIMIT 1",
+                    (owner or "main", job, kind, time.time() - window)).fetchone())
 
 
 def patrol_tick(h: Path, stall: int) -> list[dict]:
@@ -2763,7 +3168,7 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
         trim_jsonl(d / "progress.jsonl")
         rows.append(row)
         if idle > stall and not _noticed_recently(h, m.get("owner") or "main", m["job"], "job_stalled", stall):
-            append_jsonl(notice_path(h, m.get("owner") or "main"), {
+            put_notice(h, {
                 "ts": now(), "kind": "job_stalled", "job": m["job"], "owner": m.get("owner"),
                 "state": m.get("state"), "outcome": m.get("outcome"),
                 "target": m.get("target"), "idle_s": idle, "phase": phase, "job_dir": str(d),
@@ -2775,7 +3180,7 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
                                  f"要放弃就 `sw cancel {m['job']}`。"),
                     "inject": f"[worker {m['job']}] 卡住 {idle // 60} 分钟，待判读（sw log/sw continue/sw cancel）。",
                 },
-            })
+            }, window=stall)
             registry(h, "stalled", m, idle_s=idle)
     append_jsonl(h / "patrol.jsonl", {"ts": now(), "running": len(rows)})
     return rows
@@ -3121,20 +3526,11 @@ document.querySelectorAll('.filters button').forEach(function(b){{
 
 def notice_stats(h: Path) -> tuple[int, dict[str, int], dict[str, int]]:
     """返回（未读总数, 按 owner 的未读数, 按 job 的未读数）。"""
-    total = 0
-    by_owner: dict[str, int] = {}
-    by_job: dict[str, int] = {}
-    for p in (h / "notices").glob("*.jsonl"):
-        for row in read_jsonl(p):
-            if row.get("read"):
-                continue
-            owner = row.get("owner") or p.stem
-            by_owner[owner] = by_owner.get(owner, 0) + 1
-            total += 1
-            j = row.get("job")
-            if j:
-                by_job[j] = by_job.get(j, 0) + 1
-    return total, by_owner, by_job
+    with notice_store(h) as db:
+        by_owner = {row[0]: row[1] for row in db.execute("SELECT owner,COUNT(*) FROM notices WHERE read=0 GROUP BY owner")}
+        by_job = {row[0]: row[1] for row in db.execute("SELECT job,COUNT(*) FROM notices WHERE read=0 AND job IS NOT NULL GROUP BY job")}
+    return sum(by_owner.values()), by_owner, by_job
+
 
 
 CODEX_HINTS = ("重构", "架构", "设计", "方案", "评审", "疑难", "排查", "根因",
@@ -4034,6 +4430,7 @@ def _agent_offset(h: Path) -> int:
 def agent_tick(h: Path, interval: float = 1.0) -> int:
     """只提交完整且成功处理的行，半条事件留到下次；文件锁防止双消费者。"""
     with file_lock(h / "agent.lock"):
+        flush_notices(h)
         off_file = h / "agent.offset"
         off = _agent_offset(h)
         cfg = pipeline_config(h)
@@ -4149,8 +4546,6 @@ def cmd_prune(a) -> int:
     gone = []
     _, _, unread = notice_stats(h)
     records, _ = queue_records(h)
-    for path in (h / "notices").glob("*.jsonl"):
-        list(strict_jsonl(path))  # Corrupt notices must never become implicit acknowledgements.
     terminal = sorted((meta for meta in records.values() if meta.get("state") in ("settled", "verified", "canceled")),
                       key=lambda meta: datetime.fromisoformat((meta.get("settled") or meta.get("created") or "1970-01-01T00:00:00+00:00").replace("Z", "+00:00")).timestamp(), reverse=True)
     newest = {meta["job"] for meta in terminal[:getattr(a, "keep", 0)]}
@@ -4163,8 +4558,13 @@ def cmd_prune(a) -> int:
             meta = load_meta(d) if (d / "meta.json").exists() else {}
             if meta.get("job") in newest:
                 continue
-            if any(row.get("job") == meta.get("job") and not row.get("read") for row in strict_jsonl(notice_path(h, meta.get("owner") or "main"))):
+            if pending_notice(d):
                 continue
+            if meta.get("queue") and queue_state(h, meta, {**records, meta["job"]: meta})[0] in QUEUE_ACTIVE:
+                continue
+            with notice_store(h) as db:
+                if db.execute("SELECT 1 FROM notices WHERE job=? AND read=0 LIMIT 1", (meta.get("job"),)).fetchone():
+                    continue
             if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or \
                     meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")) or queue_action_alive(d, meta) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
@@ -4193,7 +4593,7 @@ QUEUE_DEFAULTS = {
     "isolate": None, "share_dependency": [], "priority": "P2", "depends_on": [],
     "require_confirmation": False, "require_review": False, "integration_required": None, "max_attempts": 1,
 }
-QUEUE_ACTIVE = {"running", "verifying", "reviewing", "admitted", "uncertain", "settling", "canceling", "awaiting_jobs"}
+QUEUE_ACTIVE = {"running", "verifying", "reviewing", "admitted", "uncertain", "settling", "canceling", "awaiting_jobs", "awaiting_notice"}
 
 
 def queue_dir(h: Path) -> Path:
@@ -4421,6 +4821,8 @@ def review_gate(meta: dict, evidence: dict) -> tuple[bool, str]:
 
 def queue_gate(h: Path, meta: dict) -> tuple[str, str]:
     queue = meta.get("queue") or {}
+    if pending_notice(h / "jobs" / meta["job"]):
+        return "awaiting_notice", "notification delivery pending; retry notices, never rerun completed work"
     links_ok, links_reason = linked_gate(h, h / "jobs" / meta["job"], meta)
     if not links_ok:
         return "awaiting_jobs", links_reason
@@ -4496,6 +4898,10 @@ def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
             return "settling", ""
         if job_alive(meta.get("pid")):
             return "uncertain", "terminal record still has a live worker PID; inspect execution evidence"
+        if meta.get("outcome") == "error" and meta.get("rounds"):
+            execution = process_evidence(h / "jobs" / meta["job"], meta, len(meta["rounds"]))
+            if execution.get("source") == "worker_process" and execution.get("state") == "exited" and execution.get("outcome") == "ok":
+                return "uncertain", "post-execution completion failed; inspect evidence instead of rerunning work"
         links_ok, links_reason = linked_gate(h, h / "jobs" / meta["job"], meta)
         if not links_ok:
             return "awaiting_jobs", links_reason
@@ -4596,6 +5002,7 @@ def queue_retry(h: Path, job: str, message=None, ack_uncertain=False, session_id
 
 
 def queue_tick(h: Path) -> dict:
+    flush_notices(h, limit=20)
     q = queue_dir(h)
     started = []
     with file_lock(q / "queue.lock"):
@@ -5119,11 +5526,8 @@ def history_compact(h: Path, apply=False, prune=False, keep=8, days=7) -> dict:
             if not layout["first"] <= consumed <= logical_end:
                 raise ValueError("consumer checkpoint is outside retained history; pruning refused")
             history_lines(h, consumed, max_lines=0, _locked=True)
-            unread = set()
-            for path in (h / "notices").glob("*.jsonl"):
-                for row in strict_jsonl(path):
-                    if not row.get("read"):
-                        unread.add(row.get("job"))
+            with notice_store(h) as db:
+                unread = {row[0] for row in db.execute("SELECT DISTINCT job FROM notices WHERE read=0")}
             referenced = {dep for meta in records.values() for dep in (meta.get("queue") or {}).get("depends_on", [])}
             remove = []
             for segment in layout["segments"][:-keep]:
@@ -5438,11 +5842,27 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--timeout", type=int, default=0)
 
     sp = add("inbox", cmd_inbox, "读完成通知（--mode followup|inject，--ack 标记已读）")
+    sp.add_argument("--cursor", default=None)
+    sp.add_argument("--limit", type=positive, default=100)
+    sp.add_argument("--all", action="store_true", help="包括已确认通知；--ack 只确认返回页")
     sp.add_argument("--ack-id", action="append", default=None, help="仅确认指定稳定通知 ID，可重复")
     sp.add_argument("--owner", default=None)
     sp.add_argument("--mode", choices=["followup", "inject"], default=None)
     sp.add_argument("--peek", action="store_true")
     sp.add_argument("--ack", action="store_true")
+
+    sp = add("notices", cmd_notices, "通知索引、完整性检查、备份与已读内容维护")
+    sp.add_argument("action", choices=["status", "check", "backup", "compact", "flush"])
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--days", type=float, default=7)
+    sp.add_argument("--keep", type=int, default=1000)
+    sp.add_argument("--prune-read", action="store_true", help="仅删除已读且无现存任务的正文，永久保留去重 ID")
+    sp.add_argument("--archive-legacy", action="store_true")
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--deep", action="store_true")
+    sp.add_argument("--file", default=None)
+    sp.add_argument("--out", default=None)
+    sp.add_argument("--bg", action="store_true")
 
     sp = add("suggest", cmd_suggest, "打印 followup / inject 两种投递模板")
     sp.add_argument("job")
@@ -5600,5 +6020,5 @@ if __name__ == "__main__":
         raise SystemExit(main(sys.argv[1:]))
     except KeyboardInterrupt:
         raise SystemExit(130)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         die(str(error))

@@ -79,7 +79,21 @@ sw wait <job> --timeout 3600
 
 ## 观测
 
-### 历史维护
+### 通知索引与维护
+
+| 命令 | 说明 |
+|---|---|
+| `sw inbox [--owner ID] [--cursor TOKEN] [--limit 100] [--all] [--ack]` | 快照分页；ack 仅确认返回页，逐 ID 确认仍可用 |
+| `sw notices status` / `sw notices check [--deep] [--bg]` | 索引统计与完整性检查；deep 校验正文 |
+| `sw notices backup [--file BACKUP.sqlite3] [--bg]` | 一致性备份，不覆盖现有文件 |
+| `sw notices compact [--days 7] [--keep 1000] [--apply] [--bg]` | 默认预览；压缩已读旧正文，保留每个 owner 最新 N 项 |
+| `sw notices compact --prune-read ...` | 显式删除无现存 job 的已读正文，保留去重 ID 与确认状态 |
+| `sw notices compact --archive-legacy [--apply] [--bg]` | 提交导入后压缩归档旧 JSONL 源文件 |
+| `sw notices flush [--bg]` | 重试待投递通知；不执行 worker，失败项保留并非零退出 |
+
+通知现在以 SQLite 为准，旧 JSONL 自动事务导入；格式不合法、缺失 / 损坏数据库不会被当作空收件箱。字段、游标和恢复边界见[通知指南](notifications.md)。
+
+### 事件历史维护
 
 | 命令 | 说明 |
 |---|---|
@@ -216,14 +230,14 @@ prune 删除合格的 Git 隔离任务时会注销对应 worktree；有价值的
 | 命令 | 说明 |
 |---|---|
 | `sw events [job] [--owner ID] [--cursor 0] [--limit 100]` | 生命周期事件分页；最多 500 条、扫描最多 1000 行；返回下一字节游标，半行等待补齐，截断/损坏明确报错 |
-| `sw inbox --owner ID --ack-id ID` | 按稳定通知 ID 确认，可重复；`--ack` 仍可确认本次选中的全部通知 |
+| `sw inbox --owner ID --ack-id ID` | 按稳定通知 ID 确认，可重复；`--ack` 只确认当前返回页 |
 | `sw admin <job> pin\|unpin` | 固定记录，保护其不被 prune 删除 |
 | `sw admin <job> archive\|unarchive` | 终态任务从默认 list 和看板隐藏/恢复，`list --all` 可查看 |
 | `sw admin <job> retire\|unretire` | 禁止/恢复后续续跑，保留原生会话 |
 | `sw metrics [--owner ID]` | 验收覆盖率、通过率、首轮通过任务数、含验收的耗时中位数及样本数；缺失 Token / 费用为 null |
 
 通知按 job、owner、轮次和结论生成稳定 ID，重复收尾与补发不会生成相同通知；明确的新验收结论可产生新通知。
-读写和确认共享文件锁；旧通知的 `read` 标志继续兼容，未携带 ID 的旧通知可使用 `--ack`。
+通知使用事务索引，旧 read 标志与 ID 迁移保留；缺少 ID 的旧记录生成稳定 legacy ID。分页和维护见[通知指南](notifications.md)。
 `/events.json?job=...&owner=...&cursor=0&limit=100` 提供同样的只读查询，不改变 agent 游标。
 逻辑字节游标跨 `history compact` 压缩保持稳定；显式清理后的旧范围会报 expired，截断 / 校验错误不自动重放。owner 精确筛选不构成本地 HTTP 认证。
 

@@ -52,4 +52,4 @@ Event cleanup removes only an oldest contiguous segment prefix, after all condit
 
 Deletion is opt-in. Without --apply the command previews its selections; unchanged state yields the same segments on application. Cleanup changes neither agent cursors nor notice content. Queries into deleted ranges explicitly expire; use history status first_cursor to choose a new starting point.
 
-Notice indexes/read-notice compaction, general log rolling, orphan command recovery and panel pagination remain on the [acceptance ledger](integration-plan.md). Per-round execution/gate/review results are retained; complete historical raw gate-log retention still needs unified maintenance.
+Notice indexes, read-body compaction and deferred delivery are described in the [notification guide](notifications.en.md). General log rolling, orphan command recovery and panel pagination remain on the [acceptance ledger](integration-plan.md). Per-round execution/gate/review results are retained; complete historical raw gate-log retention still needs unified maintenance.

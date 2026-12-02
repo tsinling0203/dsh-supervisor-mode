@@ -89,12 +89,13 @@ sequenceDiagram
 ├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md（只读）
 ├── jobs/<job>/
 │   ├── meta.json         状态机：state/outcome/session_id/rounds[]/verdict/review/pipeline
+│   ├── outbox/           待投递的稳定 ID 通知，不改变 worker 执行事实
 │   ├── task.md           任务书原文        verify.txt   gate
 │   ├── overlay.yml       按 provider 自动生成的 worker overlay
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
 │   └── review.md         审查结论
-├── notices/<owner>.jsonl 完工/卡住通知（按会话归属）
+├── notices/              index.sqlite3 · store.json · legacy/ · backups/（旧 JSONL 自动导入）
 ├── plans/<ts>-plan.md    规划稿
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```

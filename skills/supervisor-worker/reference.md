@@ -64,7 +64,7 @@ sw agent status
 `sw dispatch` 会自动 `ensure_patrol`，无需手动启停：
 
 - 每 **120s**（默认）扫一遍所有 `running/queued` job，往 `jobs/<job>/progress.jsonl` 追加一行（`idle_s`、phase、最近动作）；
-- 某 job **超过 10 分钟**（默认）没有新事件 → 往 `notices/<owner>.jsonl` 写 `job_stalled`（含判读命令与 `continue`/`cancel` 建议）；
+- 某 job **超过 10 分钟**（默认）没有新事件 → 往 `notices/index.sqlite3` 写 `job_stalled`（含判读命令与 `continue`/`cancel` 建议）；
 - settled 时照旧写完工通知；
 - 连续 **1 小时**没有任何在跑的 job → 巡检进程自己退出，下次 dispatch 再拉起（不留僵尸）。
 
@@ -119,7 +119,7 @@ codex 走 `codex exec --json`（thread_id 可 `resume`），claude 走 `claude -
 
 ## 通知（谁能唤醒会话）
 
-`sw` 是普通进程，只能写文件：`notices/<owner>.jsonl`。**它不会、也无法唤醒任何会话**。唤醒通道只有三条：
+`sw` 是普通进程，通知保存在本地 `notices/index.sqlite3`，不能靠写数据库唤醒会话。旧 JSONL 自动导入；待投递记录保存在 job/outbox。唤醒通道只有三条：
 
 | 通道 | 做法 | 特点 |
 |---|---|---|

@@ -80,6 +80,7 @@ sw config show
 - Worker 只完成本轮工作和最终答复，不改任务池、确认通知、派生替代 worker 或向主会话注入汇报；机器 gate 与后续调度归 supervisor。
 - 依赖通过结论绑定当前文件。awaiting_verification / awaiting_review / awaiting_integration 表示凭据过期，检查后复验；开工前复查失败会 held / not_started，不要派替代 job。旧审查不能因一次复验就自动适用于新代码。
 - 历史用 `sw events --cursor` 读取，压缩后裸 registry 只是活动尾部。`sw history compact` 默认预览，`--apply --bg` 后台压缩，游标保持稳定；清理需显式 `--prune`。截断 / 校验错误不从 0 重放，过期游标须按 history status 明确选起点。维护细则见仓库 `docs/history.md`。
+- inbox 默认每页 100 条，按返回 cursor / has_more 翻页；`--ack` 只确认返回页，`--ack-id` 确认明确 ID。SQLite 是实时收件箱，旧 JSONL 只作迁移源。notice_pending / awaiting_notice 表示投递未完成，修复存储后 `sw notices flush`，不重跑 worker；备份与已读维护见 `docs/notifications.md`。
 
 ### 单任务派发与监督
 
@@ -186,7 +187,7 @@ $SW_HOME (默认 ~/.dsh/workers)
 │   ├── r1/{stdout.log,stderr.log,result.md}
 │   ├── r2/…                     # continue 的后续轮次
 │   └── verdict.json             # 验收证据（命令、exit、产物命中）
-└── notices/<owner>.jsonl        # 完工通知队列（含 followup/inject 两种模板）
+└── notices/index.sqlite3        # 实时通知索引（旧 JSONL 自动导入，待投递记录在 job/outbox）
 ```
 
 ## 可选的基线、范围与可靠请求

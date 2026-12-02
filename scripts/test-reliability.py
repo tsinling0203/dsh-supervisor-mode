@@ -252,6 +252,7 @@ class Reliability(unittest.TestCase):
         sw.save_meta(d, meta)
         self.cli("continue", d.name, "ok")
         self.wait_for(lambda: sw.load_meta(d).get("state") == "verified")
+        self.cli("wait", d.name, "--timeout", "10")
         current = sw.load_meta(d)
         self.assertEqual(len(current["rounds"]), 2)
         self.assertEqual(current["session_id"], "offline-session")
@@ -585,6 +586,7 @@ class Reliability(unittest.TestCase):
         self.cli("continue", d.name, "counter", "--request-id", "continue-1")
         self.cli("continue", d.name, "counter", "--request-id", "continue-1")
         self.wait_for(lambda: sw.load_meta(d).get("state") == "verified")
+        self.cli("wait", d.name, "--timeout", "10")
         self.assertEqual(len(sw.load_meta(d)["rounds"]), 2)
         self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
         # 模拟副作用发生前后被中断的准入：不靠重试猜测结果。
@@ -599,8 +601,7 @@ class Reliability(unittest.TestCase):
         meta.update(owner="a/b", target="a/b")
         for _ in range(3):
             sw.emit_notice(self.h, d, meta)
-        p = sw.notice_path(self.h, "a/b")
-        rows = sw.read_jsonl(p)
+        rows = sw.notice_page(self.h, "a/b")["notices"]
         self.assertEqual(len(rows), 1)
         other = dict(meta, owner="a?b", job="other")
         sw.emit_notice(self.h, d, other)
@@ -610,6 +611,293 @@ class Reliability(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("inbox", "--owner", "a/b").stdout)["count"], 0)
         self.assertEqual(json.loads(self.cli("inbox", "--owner", "a?b").stdout)["count"], 1)
         self.assertEqual(sw.notice_stats(self.h)[1], {"a?b": 1})
+
+    def notice(self, identity, owner="main", read=False, job=None, text="message " * 500):
+        return {"id": identity, "owner": owner, "job": job or identity, "kind": "job_settled",
+                "round": 1, "state": "verified", "outcome": "ok", "verdict": "pass",
+                "ts": "2000-01-01T00:00:00Z", "read": read,
+                "template": {"followup": text, "inject": "later"}}
+
+    def test_legacy_notice_import_preserves_owner_ids_read_flags_and_sources(self):
+        path = sw.notice_path(self.h, "a/b")
+        rows = [self.notice("one", "a/b"), self.notice("two", "a?b", read=True)]
+        original = "".join(json.dumps(row) + "\n" for row in rows)
+        path.write_text(original)
+        first = sw.notice_page(self.h, "a/b")
+        self.assertEqual([row["id"] for row in first["notices"]], ["one"])
+        self.assertEqual(sw.notice_page(self.h, "a?b")["count"], 0)
+        self.cli("inbox", "--owner", "a/b", "--ack-id", "one")
+        self.assertEqual(path.read_text(), original)
+        with path.open("a") as out:
+            out.write(json.dumps(self.notice("three", "a/b")) + "\n")
+        self.assertEqual([row["id"] for row in sw.notice_page(self.h, "a/b")["notices"]], ["three"])
+        with patch.object(sw, "strict_jsonl", side_effect=AssertionError("unchanged legacy file was rescanned")):
+            self.assertEqual(sw.notice_stats(self.h)[0], 1)
+
+    def test_notice_import_rolls_back_corrupt_source_and_retries_without_duplicates(self):
+        import sqlite3
+        path = sw.notice_path(self.h, "main")
+        valid = json.dumps(self.notice("one")) + "\n"
+        path.write_text(valid + "broken\n")
+        with self.assertRaises(ValueError):
+            sw.notice_page(self.h, "main")
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 0)
+        self.assertEqual(path.read_text(), valid + "broken\n")
+        path.write_text(valid)
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 1)
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 1)
+
+    def test_notice_snapshot_pagination_acknowledges_only_returned_page(self):
+        for n in range(5):
+            sw.put_notice(self.h, self.notice(str(n)))
+        first = sw.notice_page(self.h, "main", limit=2, ack=True)
+        self.assertEqual(first["unread"], 3)
+        self.assertTrue(first["has_more"])
+        sw.put_notice(self.h, self.notice("late"))
+        second = sw.notice_page(self.h, "main", cursor=first["cursor"], limit=2, ack=True)
+        third = sw.notice_page(self.h, "main", cursor=second["cursor"], limit=2, ack=True)
+        self.assertEqual([r["id"] for r in first["notices"] + second["notices"] + third["notices"]], list(map(str, range(5))))
+        self.assertFalse(third["has_more"])
+        self.assertEqual([r["id"] for r in sw.notice_page(self.h, "main")["notices"]], ["late"])
+        with self.assertRaises(ValueError):
+            sw.notice_page(self.h, "other", cursor=first["cursor"])
+        with self.assertRaises(ValueError):
+            sw.notice_page(self.h, "main", cursor=first["cursor"], all_=True)
+        with self.assertRaises(ValueError):
+            sw.notice_page(self.h, "main", ack=True, ack_ids=["not-found"])
+        self.assertEqual(sw.notice_page(self.h, "main")["unread"], 1)
+
+    def test_notice_all_pages_have_an_ordered_owner_index_without_changing_identity(self):
+        import sqlite3
+        sw.put_notice(self.h, self.notice("first", read=True))
+        cursor = sw.notice_page(self.h, "main", all_=True)["cursor"]
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("DROP INDEX owner_sequence")
+        page = sw.notice_page(self.h, "main", all_=True)
+        self.assertEqual(page["cursor"], cursor)
+        with sw.notice_store(self.h) as db:
+            plan = " ".join(str(row[3]) for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM notices WHERE owner=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?", ("main", 0, 100, 10)))
+        self.assertIn("owner_sequence", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_concurrent_notice_ack_and_insert_preserve_unread_and_dedup(self):
+        for n in range(12):
+            sw.put_notice(self.h, self.notice("old-" + str(n)))
+        def write(n):
+            for _ in range(2):
+                sw.put_notice(self.h, self.notice("new-" + str(n)))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(write, n) for n in range(12)]
+            futures.append(pool.submit(sw.notice_page, self.h, "main", ack_ids=["old-" + str(n) for n in range(12)]))
+            for future in futures:
+                future.result(timeout=15)
+        self.assertEqual(sw.notice_page(self.h, "main")["unread"], 12)
+        self.assertEqual(sw.maintain_notices(self.h)["after"]["total"], 24)
+
+    def test_notice_transaction_process_crash_rolls_back_without_reset(self):
+        sw.put_notice(self.h, self.notice("kept"))
+        ready = self.base / "notice.ready"
+        code = "import runpy,sys,time;from pathlib import Path;n=runpy.run_path(sys.argv[1]);h=Path(sys.argv[2]);\nwith n['notice_store'](h) as db:\n n['notice_insert'](db,{'id':'uncommitted','owner':'main','job':'pending'});Path(sys.argv[3]).write_text('ready');time.sleep(120)"
+        process = subprocess.Popen([sys.executable, "-c", code, str(CLI), str(self.h), str(ready)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for(ready.exists)
+            process.kill(); process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill(); process.wait()
+        self.assertEqual([row["id"] for row in sw.notice_page(self.h, "main")["notices"]], ["kept"])
+
+    def test_notice_compression_keeps_payload_ids_cursor_and_unread(self):
+        for owner, count in (("a", 6), ("b", 3)):
+            for n in range(count):
+                sw.put_notice(self.h, self.notice(owner + str(n), owner, read=True))
+        sw.put_notice(self.h, self.notice("unread", "a"))
+        first = sw.notice_page(self.h, "a", limit=2, all_=True, mode="followup")
+        before = sw.maintain_notices(self.h)["after"]
+        preview = sw.maintain_notices(self.h, "compact", days=0, keep=2)
+        self.assertEqual(preview["selected"], 5)
+        self.assertEqual(sw.maintain_notices(self.h)["after"], before)
+        applied = sw.maintain_notices(self.h, "compact", apply=True, days=0, keep=2)
+        self.assertEqual(applied["after"]["compressed"], 5)
+        self.assertEqual(applied["after"]["unread"], 1)
+        rest = sw.notice_page(self.h, "a", cursor=first["cursor"], all_=True, mode="followup")
+        self.assertEqual([r["id"] for r in first["notices"] + rest["notices"]], ["a" + str(n) for n in range(6)] + ["unread"])
+        self.assertTrue(all(row["message"] == "message " * 500 for row in rest["notices"]))
+        sw.put_notice(self.h, self.notice("a0", "a", read=False))
+        self.assertEqual(sw.notice_page(self.h, "a")["unread"], 1)
+
+    def test_notice_prune_body_protects_existing_jobs_and_keeps_dedup_tombstones(self):
+        d, meta = self.job()
+        sw.put_notice(self.h, self.notice("protected", read=True, job=d.name))
+        row = self.notice("removable", read=True, job="removed-job")
+        sw.put_notice(self.h, row)
+        result = sw.maintain_notices(self.h, "compact", apply=True, days=0, keep=0, prune_read=True)
+        self.assertEqual(result["selected"], 1)
+        self.assertEqual(result["protected"], 1)
+        self.assertEqual(result["after"]["tombstones"], 1)
+        sw.put_notice(self.h, dict(row, read=False))
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 0)
+        tombstone = next(r for r in sw.notice_page(self.h, "main", all_=True)["notices"] if r["id"] == "removable")
+        self.assertTrue(tombstone["compacted"])
+        self.assertEqual(tombstone["outcome"], "ok")
+
+    def test_notice_legacy_archival_preserves_source_bytes_and_index(self):
+        import gzip
+        path = sw.notice_path(self.h, "main")
+        original = (json.dumps(self.notice("legacy")) + "\n").encode()
+        path.write_bytes(original)
+        result = sw.maintain_notices(self.h, "compact", apply=True, days=0, keep=0, archive_legacy=True)
+        self.assertFalse(path.exists())
+        self.assertEqual(gzip.decompress(Path(result["legacy_archives"][0]).read_bytes()), original)
+        self.assertEqual(sw.notice_page(self.h, "main")["unread"], 1)
+        path.write_bytes(original)
+        self.assertEqual(sw.notice_page(self.h, "main")["unread"], 1)
+
+    def test_notice_backup_and_missing_database_never_reset_inbox(self):
+        import sqlite3
+        sw.put_notice(self.h, self.notice("one"))
+        result = sw.maintain_notices(self.h, "backup")
+        with sqlite3.connect(result["file"]) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 1)
+        sw.put_notice(self.h, self.notice("two"))
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 2)
+        with self.assertRaises(ValueError):
+            sw.maintain_notices(self.h, "backup", file=result["file"])
+        path = self.h / "notices/index.sqlite3"
+        moved = self.base / "saved.sqlite3"
+        path.rename(moved)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            sw.notice_page(self.h, "main")
+        self.assertFalse(path.exists())
+        moved.rename(path)
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 2)
+
+    def test_notice_payload_damage_refuses_ack_and_deep_check(self):
+        import sqlite3
+        sw.put_notice(self.h, self.notice("one"))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}'")
+        self.cli("inbox", "--ack", code=2)
+        self.cli("notices", "check", "--deep", code=2)
+        self.assertEqual(sw.notice_stats(self.h)[0], 1)
+
+    def test_notice_schema_commit_before_marker_can_be_reopened(self):
+        original = sw.write_atomic
+        def fail(path, text):
+            if path.name == "store.json":
+                raise OSError("injected marker failure")
+            return original(path, text)
+        with patch.object(sw, "write_atomic", side_effect=fail), self.assertRaises(OSError):
+            sw.put_notice(self.h, self.notice("pending"))
+        self.assertFalse((self.h / "notices/store.json").exists())
+        sw.put_notice(self.h, self.notice("pending"))
+        self.assertEqual(sw.notice_page(self.h, "main")["count"], 1)
+
+    def test_notice_pages_bound_large_messages_and_validate_read_flags(self):
+        for n in range(4):
+            sw.put_notice(self.h, self.notice(str(n), text="x" * 700000))
+        page = sw.notice_page(self.h, "main", limit=500, mode="followup")
+        self.assertEqual(page["count"], 2)
+        self.assertTrue(page["has_more"])
+        self.assertLess(len(json.dumps(page).encode()), 2 * 1024 * 1024)
+        with self.assertRaises(ValueError):
+            sw.put_notice(self.h, dict(self.notice("invalid"), read="false"))
+        with self.assertRaises(ValueError):
+            sw.maintain_notices(self.h, "compact", owner="")
+        self.cli("notices", "compact", "--owner", "", "--bg", code=2)
+
+    def test_legacy_notice_special_files_and_duplicate_ack_fields_are_rejected(self):
+        path = sw.notice_path(self.h, "main")
+        os.mkfifo(str(path))
+        started = time.monotonic()
+        with self.assertRaises(ValueError):
+            sw.notice_page(self.h, "main")
+        self.assertLess(time.monotonic() - started, 2)
+        path.unlink()
+        path.write_text('{"id":"one","owner":"main","read":false,"read":true}\n')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            sw.notice_page(self.h, "main")
+        path.unlink()
+        sw.put_notice(self.h, self.notice("valid"))
+        for field, value in (("owner", False), ("id", False), ("read", 1)):
+            row = self.notice("invalid")
+            row[field] = value
+            with self.assertRaises(ValueError):
+                sw.put_notice(self.h, row)
+        self.assertEqual(sw.notice_page(self.h, "main")["unread"], 1)
+
+    def test_notice_failure_keeps_completed_worker_and_never_auto_reexecutes(self):
+        path = sw.notice_path(self.h, "main")
+        path.write_text("broken\n")
+        d = self.add_queue("once", "counter", "--max-attempts", "3")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("once")
+        self.assertEqual(self.queue_states()["once"], "awaiting_notice")
+        self.assertEqual(sw.load_meta(d)["state"], "verified")
+        self.assertEqual(sw.load_meta(d)["outcome"], "ok")
+        self.assertTrue(sw.pending_notice(d))
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.assertEqual(len(sw.load_meta(d)["rounds"]), 1)
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+        self.cli("notices", "flush", code=1)
+        self.cli("prune", "--days", "0", code=2)
+        self.assertTrue(d.exists())
+        path.unlink()
+        self.cli("queue", "tick")
+        self.assertFalse(sw.pending_notice(d))
+        self.assertEqual(self.queue_states()["once"], "complete")
+        self.assertEqual(sw.notice_stats(self.h)[0], 1)
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
+
+    def test_notice_outbox_survives_commit_before_cleanup_and_does_not_unack(self):
+        d, meta = self.job()
+        original = Path.unlink
+        def interrupt(path, *args, **kwargs):
+            if path.parent.name == "outbox":
+                raise OSError("crash after notice commit")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "unlink", interrupt):
+            self.assertFalse(sw.emit_notice(self.h, d, meta))
+        notice = sw.notice_page(self.h, "offline")["notices"][0]
+        sw.notice_page(self.h, "offline", ack_ids=[notice["id"]])
+        self.assertTrue(sw.pending_notice(d))
+        self.assertEqual(sw.flush_notices(self.h)["delivered"], 1)
+        self.assertFalse(sw.pending_notice(d))
+        self.assertEqual(sw.notice_page(self.h, "offline")["unread"], 0)
+
+    def test_notice_outbox_blocks_prune_and_flushes_without_replaying_events(self):
+        d, meta = self.job()
+        meta.update(state="canceled", outcome="canceled")
+        sw.save_meta(d, meta)
+        with patch.object(sw, "put_notice", side_effect=OSError("temporarily unavailable")):
+            self.assertFalse(sw.emit_notice(self.h, d, meta))
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        with patch.object(sw, "handle_event") as handler:
+            self.assertEqual(sw.agent_tick(self.h), 0)
+            handler.assert_not_called()
+        self.assertFalse(sw.pending_notice(d))
+        self.assertEqual(sw.notice_page(self.h, "offline")["unread"], 1)
+        sw.notice_page(self.h, "offline", ack=True)
+        self.cli("prune", "--days", "0")
+        self.assertFalse(d.exists())
+
+    def test_post_execution_error_requires_inspection_instead_of_budget_retry(self):
+        d = self.add_queue("once", "counter", "--max-attempts", "3")
+        self.cli("queue", "tick")
+        self.wait_queue_terminal("once")
+        self.cli("inbox", "--ack")
+        meta = sw.load_meta(d)
+        meta.update(state="settled", outcome="error", result={"preview": "post execution storage failure"})
+        sw.save_meta(d, meta)
+        self.assertEqual(self.queue_states()["once"], "uncertain")
+        self.assertEqual(json.loads(self.cli("queue", "tick").stdout)["started"], [])
+        self.cli("prune", "--days", "0")
+        self.assertTrue(d.exists())
+        self.assertEqual((self.cwd / "runs.txt").read_text(), "1")
 
     def test_owner_overview_does_not_include_suffix_or_other_jobs(self):
         d, meta = self.job()

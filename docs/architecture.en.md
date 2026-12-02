@@ -75,12 +75,13 @@ sequenceDiagram
 ├── queues/               control.json · imports/<batch>.json · scheduler.log · backlog.md (read-only)
 ├── jobs/<job>/
 │   ├── meta.json         state machine + session_id + rounds[] + verdict + review
+│   ├── outbox/           durable pending notices, separate from execution facts
 │   ├── task.md           task text            verify.txt  gate
 │   ├── overlay.yml       generated per provider/model
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
 │   ├── verdict.json      gate evidence
 │   └── review.md         review verdict
-├── notices/<owner>.jsonl completion / stall notices per session
+├── notices/              index.sqlite3 · store.json · legacy/ · backups/ (old JSONL imports automatically)
 ├── plans/<ts>-plan.md    plans
 └── patrol.jsonl / agent.log / serve.log / fallback.log
 ```

@@ -61,7 +61,21 @@ Batch replay does not redispatch. See the [task pool guide](queue.en.md) for JSO
 
 ## Observe
 
-### History maintenance
+### Notification indexes and maintenance
+
+| Command | Purpose |
+|---|---|
+| `sw inbox [--owner ID] [--cursor TOKEN] [--limit 100] [--all] [--ack]` | Snapshot pages; ack only returned rows, with explicit ID acknowledgement retained |
+| `sw notices status` / `sw notices check [--deep] [--bg]` | Counts and integrity checks; deep validates bodies |
+| `sw notices backup [--file BACKUP.sqlite3] [--bg]` | Consistent backup, never overwrite an existing file |
+| `sw notices compact [--days 7] [--keep 1000] [--apply] [--bg]` | Preview/compress old read bodies, keeping N latest read notices per owner |
+| `sw notices compact --prune-read ...` | Explicitly remove read bodies without existing jobs, retaining deduplication IDs/acknowledgements |
+| `sw notices compact --archive-legacy [--apply] [--bg]` | Archive legacy JSONL only after committed import |
+| `sw notices flush [--bg]` | Retry pending delivery without executing workers; failures remain pending and return nonzero |
+
+SQLite is authoritative; legacy JSONL imports transactionally. Invalid input or missing/damaged databases never become empty inboxes. See the [notification guide](notifications.en.md) for cursors and recovery limits.
+
+### Event history maintenance
 
 | Command | Purpose |
 |---|---|
@@ -201,7 +215,7 @@ Inspect status/wait/events before making another side-effect request. Dispatch r
 | `sw metrics [--owner ID]` | verification coverage/pass rate, first-round passes, duration median including verification and sample count; unknown tokens/cost are null |
 
 Notice IDs depend on job, owner, round and conclusion. Duplicate cleanup/notify calls deduplicate; a new conclusion can produce a new notice.
-Writers and acknowledgements share a lock. Legacy read flags remain supported; old notices without IDs can use bulk `--ack`.
+Writers and acknowledgements use the transactional index. Legacy read flags/IDs are preserved; missing IDs receive stable legacy IDs. --ack affects only the returned page. See the [notification guide](notifications.en.md).
 `/events.json?job=...&owner=...&cursor=0&limit=100` provides the same read-only query without advancing the agent cursor.
 Logical byte cursors survive history compact. Explicitly deleted ranges expire; truncation/checkpoint failures never reset consumption automatically. Exact owner filtering is not HTTP authentication.
 Prune protects active, verifying, watched, pinned and unread records. See the [capability comparison](reference-integration.en.md) for adopted and deferred functionality.
