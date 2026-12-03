@@ -173,9 +173,10 @@ def log_layout(path: Path) -> dict:
         end = segment["end"]
     if type(layout["base"]) is not int or end != layout["base"]:
         raise ValueError("noncontiguous log layout")
-    if layout.get("pending"):
+    if "pending" in layout:
         pending = layout["pending"]
-        fields(pending, ("raw_sha256", "raw_size", "old_base"))
+        fields(pending, ("raw_sha256", "raw_size", "old_base"), ("raw_mtime_ns",))
+        if "raw_mtime_ns" in pending and (type(pending["raw_mtime_ns"]) is not int or pending["raw_mtime_ns"] < 0): raise ValueError("invalid log timestamp")
         if (type(pending["old_base"]) is not int or type(pending["raw_size"]) is not int
                 or pending["old_base"] < layout["first"] or pending["raw_size"] <= 0
                 or pending["old_base"] + pending["raw_size"] != layout["base"]
@@ -199,6 +200,8 @@ def log_layout(path: Path) -> dict:
                 stream.flush(); os.fsync(stream.fileno())
         elif raw["bytes"]:
             raise ValueError("log changed during interrupted archive; refusing to truncate")
+        if "raw_mtime_ns" in pending:
+            os.utime(path, ns=(path.stat().st_atime_ns, pending["raw_mtime_ns"]))
         layout.pop("pending")
         write_atomic(index, canonical(layout))
         log_sync_directory(index.parent)
@@ -295,6 +298,7 @@ def compact_log(path: Path, layout=None) -> dict:
     """Caller holds the log lock and has excluded noncooperative writers."""
     parts, index, _ = log_paths(path)
     layout = layout or log_layout(path)
+    original_mtime = path.stat().st_mtime_ns
     original = log_receipt_raw(path)
     if not original["bytes"]: return layout
     # An initial committed index distinguishes uncommitted staging files after a
@@ -325,24 +329,27 @@ def compact_log(path: Path, layout=None) -> dict:
     log_sync_directory(parts)
     log_sync_directory(index.parent)
     layout = {**layout, "base": position, "segments": layout["segments"] + segments,
-              "pending": {"raw_sha256": original["sha256"], "raw_size": original["bytes"], "old_base": layout["base"]}}
+              "pending": {"raw_sha256": original["sha256"], "raw_size": original["bytes"], "old_base": layout["base"], "raw_mtime_ns": original_mtime}}
     write_atomic(index, canonical(layout))
     log_sync_directory(index.parent)
     return log_layout(path)  # Journal recovery safely clears the archived raw generation.
 
 
-def log_tail(path: Path, count=20, byte_limit=65536) -> list[str]:
+def log_tail_page(path: Path, count=20, byte_limit=65536):
     if count < 0 or count > 1000: raise ValueError("log tail count must be 0..1000")
-    if not count: return []
     with open_log(path) as stream:
         first = stream.tell(); stream.seek(0, os.SEEK_END)
-        start = max(first, stream.tell() - byte_limit)
+        end = stream.tell(); start = max(first, end - byte_limit)
         partial = False
         if start > first:
             stream.seek(start - 1); partial = stream.read(1) != b"\n"
         stream.seek(start); data = stream.read(byte_limit)
     lines = data.decode("utf-8", "replace").splitlines()
-    return (lines[1:] if partial else lines)[-count:]
+    return ((lines[1:] if partial else lines)[-count:] if count else []), end
+
+
+def log_tail(path: Path, count=20, byte_limit=65536) -> list[str]:
+    return log_tail_page(path, count, byte_limit)[0]
 
 
 def append_jsonl(p: Path, obj: dict) -> None:
@@ -858,6 +865,8 @@ def _mirror(line: str) -> None:
 
 def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
               session_id: str | None, mirror: bool = False) -> int:
+    if any((rd / name).exists() for name in ("events.jsonl", "stderr.log", "mirror.log")):
+        raise ValueError("round output already exists; refusing to overwrite retained evidence")
     rec = round_rec(meta, n)
     if meta.get("queue"):
         task += ("\n\n[SW 验收契约]\n"
@@ -875,8 +884,8 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
              "报告不超过 8192 字节，细节放产物文件；执行结论由 supervisor 记录，报告不能覆盖退出码。\n")
     (rd / "task.md").write_text(task, "utf-8")
     ev_path = rd / "events.jsonl"
-    err = (rd / "stderr.log").open("w", encoding="utf-8")
-    ev_out = ev_path.open("w", encoding="utf-8")
+    err = (rd / "stderr.log").open("x", encoding="utf-8")
+    ev_out = ev_path.open("x", encoding="utf-8")
     agent = agent_of(meta)
     prompt = task
     if agent in ("codex", "claude", "opencode") and len(task) > 20000:
@@ -1110,9 +1119,13 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             drain(objs)
         rc = proc.poll()
         if rc is not None:
-            off, buf, objs = _read_new_events(ev_path, off, buf)
-            if objs:
-                drain(objs)
+            while True:
+                previous = off
+                off, buf, objs = _read_new_events(ev_path, off, buf)
+                if objs:
+                    drain(objs)
+                if off == previous:
+                    break
             break
         if deadline and time.monotonic() > deadline:
             timed_out = True
@@ -1394,7 +1407,7 @@ def log_receipt(path: Path) -> dict:
     if path.is_symlink() or not path.is_file():
         raise ValueError("worker log must be a regular file")
     digest, size = hashlib.sha256(), 0
-    with path.open("rb") as stream:
+    with open_log(path) as stream:
         for chunk in iter(lambda: stream.read(1048576), b""):
             digest.update(chunk); size += len(chunk)
     return {"sha256": digest.hexdigest(), "bytes": size}
@@ -1468,7 +1481,7 @@ def observe_worker(logs: Path) -> int:
 
 def worker_event_summary(path: Path, agent: str) -> dict:
     text, session, error = "", None, None
-    with path.open("rb") as stream:
+    with open_log(path) as stream:
         while True:
             line = stream.readline(1048577)
             if not line:
@@ -3578,31 +3591,47 @@ def round_log_files(d: Path, name: str) -> list[Path]:
 def cmd_log(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
-    meta = load_meta(d)
+    if not 1 <= a.n <= 1000: die("log -n must be 1..1000")
     files = round_log_files(d, "events.jsonl")
     if not files:
         die(f"no events yet: {a.job}")
     p = files[-1]
-    lines = p.read_text("utf-8", errors="replace").splitlines()
+    lines, pos = log_tail_page(p, a.n)
+    for line in lines: print(fmt_event(line), flush=True)
     if a.follow:
         deadline = time.time() + a.timeout if a.timeout else None
-        pos = 0
+        pending, skipping = b"", False
         while True:
+            latest = round_log_files(d, "events.jsonl")
+            if latest and latest[-1] != p:
+                p, pos, pending, skipping = latest[-1], 0, b"", False
+                print("-- round: " + p.parent.name, flush=True)
+            more = False
             if p.exists():
-                txt = p.read_text("utf-8", errors="replace").splitlines()
-                for line in txt[pos:]:
-                    print(fmt_event(line), flush=True)
-                pos = len(txt)
-            m = load_meta(d)
-            if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid")) and not job_alive(m.get("watcher_pid")):
-                print(f"-- settled: outcome={m.get('outcome')} verdict={(m.get('verdict') or {}).get('verdict')}")
-                return 0
+                with open_log(p) as stream:
+                    end = stream.seek(0, os.SEEK_END)
+                    if pos > end: raise ValueError("worker log was truncated; refusing to reset its cursor")
+                    stream.seek(pos); data = stream.read(65536); pos = stream.tell(); more = pos < end
+                pending += data
+                while b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    if not skipping:
+                        if len(raw) > 1048576: print("-- oversized event omitted; original bytes retained", flush=True)
+                        else: print(fmt_event(raw.decode("utf-8", "replace")), flush=True)
+                    skipping = False
+                if len(pending) > 1048576:
+                    print("-- oversized event omitted; original bytes retained", flush=True)
+                    pending, skipping = b"", True
             if deadline and time.time() > deadline:
                 print("-- timeout waiting")
                 return 0
+            if more: continue
+            m = load_meta(d)
+            if m.get("state") in ("settled", "verified", "canceled") and not job_alive(m.get("verification_pid")) and not job_alive(m.get("watcher_pid")):
+                if pending and not skipping: print(fmt_event(pending.decode("utf-8", "replace")), flush=True)
+                print(f"-- settled: outcome={m.get('outcome')} verdict={(m.get('verdict') or {}).get('verdict')}")
+                return 0
             time.sleep(1.0)
-    for line in lines[-a.n:]:
-        print(fmt_event(line))
     return 0
 
 
@@ -3611,6 +3640,7 @@ def fmt_event(line: str) -> str:
         o = json.loads(line)
     except Exception:
         return line
+    if not isinstance(o, dict): return line
     t = o.get("type")
     if t == "text":
         return f"[text] {brief(o.get('text'), 400)}"
@@ -3696,11 +3726,7 @@ def last_round_activity(d: Path) -> tuple[str, str]:
         return "queued", "尚无事件"
     p = rounds[-1]
     try:
-        with p.open("rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 40000))
-            tail = f.read().decode("utf-8", "replace").splitlines()
+        tail = log_tail(p, 1000, 40000)
     except Exception:
         return "unknown", "无法读取事件"
     phase, line = "running", ""
@@ -3868,16 +3894,19 @@ def _read_new_events(path: Path, off: int, buf: bytes):
     try:
         with path.open("rb") as f:
             f.seek(off)
-            data = f.read()
+            data = f.read(65536)
     except FileNotFoundError:
         return off, buf, []
     if not data:
         return off, buf, []
     off += len(data)
     buf += data
+    if len(buf) > 1048576 and b"\n" not in buf:
+        raise ValueError("worker event exceeds 1 MiB; original output retained")
     *lines, buf = buf.split(b"\n")
     objs = []
     for line in lines:
+        if len(line) > 1048576: raise ValueError("worker event exceeds 1 MiB; original output retained")
         line = line.strip()
         if not line.startswith(b"{"):
             continue
@@ -5208,6 +5237,8 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
     h = h or home(argparse.Namespace())
     log_dir = Path(log_dir) if log_dir else h / "captures" / uuid.uuid4().hex
     log_dir.mkdir(parents=True, exist_ok=True)
+    if any((log_dir / name).exists() for name in ("events.jsonl", "stderr.log", "execution.json")):
+        raise ValueError("capture output already exists; use a new attempt to preserve retained evidence")
     options = argparse.Namespace(agent=agent, model=model, effort=effort,
                                  provider=provider, patch=patch, sandbox=sandbox)
     meta = {**execution_settings(h, log_dir, options), "cwd": cwd}
@@ -5228,7 +5259,7 @@ def run_agent_capture(agent: str, cwd: str, prompt: str, model: str | None = Non
     events, errors = log_dir / "events.jsonl", log_dir / "stderr.log"
     prompt_file = log_dir / "prompt.md"
     prompt_file.write_text(prompt + "\n", "utf-8")
-    with prompt_file.open("r", encoding="utf-8") as source, events.open("w", encoding="utf-8") as out, errors.open("w", encoding="utf-8") as err:
+    with prompt_file.open("r", encoding="utf-8") as source, events.open("x", encoding="utf-8") as out, errors.open("x", encoding="utf-8") as err:
         proc = None
         try:
             proc = tracked_launch(log_dir, cmd, cwd, stdin=source if stdin_arg is None else stdin_arg,
@@ -6894,14 +6925,87 @@ def diagnostic_log(h: Path, value: str) -> Path:
     relative = Path(value)
     allowed = value in ("pipeline.jsonl", "patrol.jsonl", "queues/scheduler-errors.jsonl") or (
         len(relative.parts) == 3 and relative.parts[0] == "jobs" and relative.parts[2] == "progress.jsonl")
+    allowed = allowed or (len(relative.parts) in (4, 6) and relative.parts[0] == "jobs"
+        and re.fullmatch(r"r[0-9]+", relative.parts[2]) and (
+            len(relative.parts) == 4 and relative.name in ("events.jsonl", "stderr.log", "mirror.log")
+            or len(relative.parts) == 6 and relative.parts[3] == "quality"
+            and re.fullmatch(r"(?:baseline|verify|review|integration)-[A-Za-z0-9_-]+", relative.parts[4])
+            and relative.name in ("stdout.log", "stderr.log", "events.jsonl")))
     if not allowed or relative.is_absolute() or ".." in relative.parts:
-        raise ValueError("select a cooperative diagnostic log: pipeline.jsonl, patrol.jsonl, queues/scheduler-errors.jsonl, jobs/JOB/progress.jsonl")
+        raise ValueError("select a diagnostic log or jobs/JOB/rN/{events.jsonl,stderr.log,mirror.log,quality/ATTEMPT/STREAM}")
     path = h
     for part in relative.parts:
         path = path / part
         if path.is_symlink(): raise ValueError("log path must not contain symlinks")
     if not path.is_file(): raise ValueError("log does not exist: " + str(path))
     return path
+
+
+def log_write_handles(path: Path) -> list:
+    """Positive check for inherited write FDs, including escaped process groups."""
+    if sys.platform.startswith("linux") and Path("/proc/self/fd").exists():
+        target = path.stat(); writers = []
+        for process in Path("/proc").iterdir():
+            if not process.name.isdigit(): continue
+            try:
+                if process.stat().st_uid != os.getuid(): continue
+                for descriptor in (process / "fd").iterdir():
+                    try:
+                        info = descriptor.stat()
+                        if (info.st_dev, info.st_ino) != (target.st_dev, target.st_ino): continue
+                        flags = (process / "fdinfo" / descriptor.name).read_text()
+                        match = re.search(r"(?m)^flags:\s*([0-7]+)$", flags)
+                        if not match: raise ValueError("cannot confirm log descriptor access")
+                        if int(match[1], 8) & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR): writers.append(int(process.name))
+                    except FileNotFoundError: continue
+            except FileNotFoundError: continue
+            except PermissionError as error: raise ValueError("cannot inspect potential log writer: " + process.name) from error
+        return sorted(set(writers))
+    executable = shutil.which("lsof")
+    if not executable: raise ValueError("cannot prove closed log writers: /proc or lsof is required for execution-log compression")
+    probe = subprocess.run([executable, "-nP", "-F", "pfa", "--", str(path)], capture_output=True, text=True, timeout=5)
+    if probe.returncode not in (0, 1) or probe.stderr.strip(): raise ValueError("log writer inspection is unconfirmed")
+    pid, writers, descriptor, access = None, set(), False, False
+    for line in probe.stdout.splitlines():
+        if line.startswith(("p", "f")):
+            if descriptor and not access: raise ValueError("unknown log descriptor access")
+            descriptor, access = line.startswith("f"), False
+        if line.startswith("p") and line[1:].isdigit(): pid = int(line[1:])
+        if line.startswith("a"):
+            if not descriptor: raise ValueError("log access has no descriptor")
+            access = True
+            if line[1:] not in ("r", "w", "u"): raise ValueError("unknown log descriptor access")
+            if line[1:] in ("w", "u"):
+                if pid is None: raise ValueError("log writer has no identity")
+                writers.add(pid)
+    if descriptor and not access: raise ValueError("unknown log descriptor access")
+    return sorted(writers)
+
+
+@contextmanager
+def execution_archive_guard(h: Path, path: Path):
+    relative = path.relative_to(h).parts
+    if len(relative) not in (4, 6):
+        yield {"kind": "diagnostic"}; return
+    d, logs = h / "jobs" / relative[1], path.parent
+    with file_lock(d / "job.lock"), file_lock(logs / "launch.lock"), file_lock(logs / "engine.launch.lock"):
+        meta = bounded_json(d / "meta.json", 8 * 1024 * 1024)
+        if meta.get("job") != relative[1] or int(relative[2][1:]) > len(meta.get("rounds") or []): raise ValueError("log round does not match job metadata")
+        launch = bounded_json(logs / "launch.json", 1048576)
+        if identity_state(launch.get("supervisor_pid"), launch.get("supervisor_started")) != "gone": raise ValueError("log supervisor is still active or unconfirmed")
+        names = ["process.json", "engine.json"] if len(relative) == 4 else ["process.json"]
+        for name in names:
+            process = bounded_json(logs / name, 1048576)
+            if process.get("id") != launch.get("id") or process.get("state") not in ("exited", "not_started") or action_process_state(process) != "gone":
+                raise ValueError("log process/group is active, starting or unconfirmed")
+        if len(relative) == 4:
+            worker = launch.get("worker") or {}
+            if worker.get("job") != meta["job"] or worker.get("round") != int(relative[2][1:]): raise ValueError("worker log has no matching launch intent")
+            supervision = bounded_json(logs / "supervision.json", 1048576)
+            if identity_state(supervision.get("pid"), supervision.get("process_started")) != "gone": raise ValueError("round supervisor is still active or unconfirmed")
+        writers = log_write_handles(path)
+        if writers: raise ValueError("log still has open write handles: " + ",".join(map(str, writers)))
+        yield {"kind": "execution", "closed_launch_id": launch["id"]}
 
 
 def cmd_logs(a) -> int:
@@ -6924,7 +7028,7 @@ def cmd_logs(a) -> int:
         result = {"pid": _spawn_bg(h, argv, output.with_suffix(".log")), "file": str(output)}
     else:
         try:
-            with file_lock(log_paths(path)[2]):
+            with (execution_archive_guard(h, path) if a.action == "compact" else nullcontext({} )) as guard, file_lock(log_paths(path)[2]):
                 layout = log_layout(path)
                 raw_bytes = path.stat().st_size
                 if a.action == "compact" and a.apply:
@@ -6933,7 +7037,7 @@ def cmd_logs(a) -> int:
                           "end_cursor": layout["base"] + path.stat().st_size, "segments": len(layout["segments"]),
                           "raw_bytes": path.stat().st_size,
                           "compressed_bytes": sum((log_paths(path)[0] / row["file"]).stat().st_size for row in layout["segments"]),
-                          "retention": "all", "state": "ok"}
+                          "retention": "all", "state": "ok", **guard}
                 if a.action == "compact": result.update(applied=a.apply, candidate_bytes=raw_bytes)
                 if a.action == "read":
                     with io.BufferedReader(LogView(path, layout)) as stream:
@@ -7310,7 +7414,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--cursor", type=int, default=0)
     sp.add_argument("--limit", type=int, default=100)
 
-    sp = add("logs", cmd_logs, "诊断 / 进度日志分段压缩与有界读取，保留全部历史和逻辑字节游标")
+    sp = add("logs", cmd_logs, "诊断与已结束执行日志分段压缩、有界读取，保留历史和字节游标")
     sp.add_argument("action", choices=["status", "read", "compact"])
     sp.add_argument("--file", required=True, help="SW_HOME 下的诊断日志相对路径")
     sp.add_argument("--cursor", type=int, default=0)

@@ -68,6 +68,18 @@ The original path holds only the active tail. Preserve its `.parts/` directory a
 
 Compression verifies durable segments before committing its journal and clearing the archived tail. Recovery handles interruption between commits; corrupt segments or an unexpectedly changed raw tail prevent truncation. Uncommitted staging files are ignored by readers and removed by the next compaction. Use `--bg` for large files: the returned file holds the maintenance result, including state=error for processing failures. An `--out` inside SW_HOME must be `history/logs-NAME.json` to avoid overwriting task state.
 
-Stop old agent/patrol/queue processes and other old CLI writers sharing SW_HOME before upgrading, then restart after updating. Old writers do not honor this lock or logical layout and must not be mixed. Diagnostic segments are not automatically pruned; job-local progress is deleted only by guarded job pruning. Worker events, stderr, raw gate/review output and daemon logs held open as stdout are outside this command's compression scope and remain independently retained per round/attempt. Continuous output still consumes disk; monitor available space.
+Stop old agent/patrol/queue processes and other old CLI writers sharing SW_HOME before upgrading, then restart after updating. Old writers do not honor this lock or logical layout and must not be mixed. Diagnostic segments are not automatically pruned; job-local progress is deleted only by guarded job pruning. Daemon logs held open as stdout and standalone plan/capture logs remain outside this command's compression scope. Continuous output still consumes disk; monitor available space.
 
-See [notifications](notifications.en.md) for delivery/body maintenance and [recovery](quality-recovery.en.md) for retained execution logs and orphan handling. The [workbench](workbench.en.md) now provides task/event pages. Raw execution-stream compression, combined long-running load and native host integration remain on the [acceptance ledger](integration-plan.md).
+See [notifications](notifications.en.md) for delivery/body maintenance and [recovery](quality-recovery.en.md) for retained execution logs and orphan handling. The [workbench](workbench.en.md) now provides task/event pages. Combined long-running load and other transport environments remain on the [acceptance ledger](integration-plan.md).
+
+## Closed execution logs
+
+```bash
+sw logs compact --file jobs/JOB/r1/events.jsonl
+sw logs compact --file jobs/JOB/r1/events.jsonl --apply --bg
+sw logs read --file jobs/JOB/r1/events.jsonl --cursor 0
+```
+
+Supported streams are per-round `events.jsonl`, `stderr.log`, `mirror.log` and `stdout.log`, `stderr.log`, `events.jsonl` under `quality/{baseline,verify,review,integration}-ATTEMPT`. Execution logs are never rotated automatically. Compression requires matching launch records, confirmed termination of supervisors, native processes and descendant groups, and no visible write handles for the current user. Linux uses `/proc`; other systems require `lsof`. Active, unknown, untracked legacy processes or unavailable handle inspection block compression.
+
+Logical bytes, SHA-256 receipts, modification times, native exits and round metadata remain intact. `sw log`, result evidence and the workbench read the segmented view. The original path contains only the tail; use `logs read` for complete bytes. Continuation creates a new round without overwriting archived output. Corrupt segments invalidate the result summary while preserving independently observed native exit facts.

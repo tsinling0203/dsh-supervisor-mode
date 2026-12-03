@@ -100,6 +100,7 @@ sw wait <job> --timeout 3600
 | `sw history status` | 可用游标范围、活动尾部大小、压缩段和消费者位置 |
 | `sw logs status/read --file jobs/JOB/progress.jsonl [--cursor 0 --limit 65536]` | 诊断 / 进度日志的原始字节游标分页；完整历史包含压缩段 |
 | `sw logs compact --file patrol.jsonl [--apply] [--bg]` | 默认预览；锁内压缩诊断日志，保留全部旧内容，不压缩活跃执行流 |
+| `sw logs compact --file jobs/JOB/r1/events.jsonl [--apply] [--bg]` | 压缩已确认结束的执行日志；身份未知或存在写句柄时拒绝，见[指南](history.md)。 |
 | `sw history compact [--apply] [--bg]` | 默认预览；分段 gzip 压缩，逻辑字节游标保持稳定 |
 | `sw history compact --prune --keep-segments 8 --days 7 [--apply] [--bg]` | 只清理已消费、无现存 job / 未读通知保护的最老前缀段 |
 | `sw prune --days 7 --keep 20 [--dry-run]` | 清理可删除的任务，额外保留最新 N 个终态任务；损坏通知阻止删除 |

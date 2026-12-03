@@ -75,6 +75,18 @@ sw progress JOB -n 20
 
 压缩先保存并校验分段，再提交写前日志，最后清空已保存的原始尾部。两次提交之间中断可恢复；发现分段损坏或原始尾部被其他写入者修改时拒绝截断。准备中但未提交的文件不纳入查询，下一次压缩清除这些临时副本。大文件使用 `--bg`，返回的 file 保存维护结果；处理失败时记录 state=error。`--out` 位于 SW_HOME 内时只能选 `history/logs-NAME.json`，防止覆盖任务状态。
 
-升级前先停止使用同一 SW_HOME 的旧 agent / patrol / queue 和其他旧版 CLI，更新后再启动；旧版写入者不认识新锁和逻辑布局，不能混用。默认不会清理诊断压缩段；任务内进度随受保护的 job prune 一并删除。worker 事件、stderr、gate / review 原始输出和仍持有 stdout 的守护进程日志不在此命令的压缩范围，避免截断活跃证据。它们仍按轮次 / 执行独立保留，持续输出仍会占用磁盘，需要监控空间。
+升级前先停止使用同一 SW_HOME 的旧 agent / patrol / queue 和其他旧版 CLI，更新后再启动；旧版写入者不认识新锁和逻辑布局，不能混用。默认不会清理诊断压缩段；任务内进度随受保护的 job prune 一并删除。仍持有 stdout 的守护进程日志、独立 plan / capture 日志不在此命令的压缩范围；持续输出仍会占用磁盘，需要监控空间。
 
-通知索引、正文维护与投递恢复见[通知指南](notifications.md)，独立执行日志及孤儿恢复见[恢复指南](quality-recovery.md)。[工作台](workbench.md)已提供任务 / 事件分页；原始执行流压缩、整体长期负载与真实宿主联调仍在[融合验收账本](integration-plan.md)中继续实施。
+通知索引、正文维护与投递恢复见[通知指南](notifications.md)，独立执行日志及孤儿恢复见[恢复指南](quality-recovery.md)。[工作台](workbench.md)已提供任务 / 事件分页；整体长期负载与其他传输环境仍在[融合验收账本](integration-plan.md)中继续实施。
+
+## 已结束的执行日志
+
+```bash
+sw logs compact --file jobs/JOB/r1/events.jsonl                # 检查并预览
+sw logs compact --file jobs/JOB/r1/events.jsonl --apply --bg   # 后台压缩
+sw logs read --file jobs/JOB/r1/events.jsonl --cursor 0
+```
+
+支持各轮 `events.jsonl`、`stderr.log`、`mirror.log`，以及 `quality/baseline-*`、`verify-*`、`review-*`、`integration-*` 下的 `stdout.log`、`stderr.log`、`events.jsonl`。不会自动轮转执行日志。压缩前核验对应启动记录、监督进程、原生进程与进程组均已结束，并检查当前用户可见的文件写句柄；Linux 使用 `/proc`，其他系统需要 `lsof`。仍活跃、身份未知、缺少完整启动记录或无法检查句柄时拒绝压缩，旧版无追踪记录不能强制绕过。
+
+压缩保留完整逻辑字节、SHA-256 凭据、原始修改时间、实际退出码和轮次元数据。`sw log`、结果证据和工作台通过分段视图读取；直接读取原路径只能看到尾部，应使用 `logs read` 导出完整内容。继续任务创建新轮次，不覆盖旧日志；分段损坏时证据检查保留真实退出事实，但不再把结果判为成功。

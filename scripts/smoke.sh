@@ -59,6 +59,7 @@ python3 scripts/test-daemons.py && ok "independent daemon ownership" || bad "ind
 python3 scripts/test-quality.py && ok "quality logs and recovery" || bad "quality logs and recovery"
 python3 scripts/test-worker-recovery.py && ok "worker fact recovery" || bad "worker fact recovery"
 python3 scripts/test-logs.py && ok "diagnostic log archives" || bad "diagnostic log archives"
+python3 scripts/test-execution-logs.py && ok "closed execution log archives" || bad "closed execution log archives"
 python3 scripts/test-workbench.py && ok "workbench HTTP pages and evidence" || bad "workbench HTTP pages and evidence"
 if command -v node >/dev/null 2>&1; then
   node --test scripts/test-panel.mjs && ok "panel behavior" || bad "panel behavior"
