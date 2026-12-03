@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import fnmatch
 import glob
 import gzip
@@ -132,28 +133,243 @@ def file_lock(path: Path, blocking: bool = True):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+LOG_PART_BYTES = 8 * 1024 * 1024
+LOG_ROLL_BYTES = 1024 * 1024
+LOG_COOPERATIVE = {"pipeline.jsonl", "patrol.jsonl", "progress.jsonl", "scheduler-errors.jsonl"}
+_LOG_CHECKED = {}
+
+
+def log_paths(path: Path):
+    paths = tuple(path.with_name(path.name + suffix) for suffix in (".parts", ".index.json", ".log.lock"))
+    if any(p.is_symlink() for p in paths): raise ValueError("log sidecars must not be symlinks")
+    return paths
+
+
+def log_sync_directory(path: Path):
+    if os.name == "nt": return
+    fd = os.open(str(path), os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def log_layout(path: Path) -> dict:
+    parts, index, _ = log_paths(path)
+    if not index.exists():
+        if parts.exists() and any(parts.iterdir()):
+            raise ValueError("log parts have no committed index: " + str(path))
+        return {"v": 1, "first": 0, "base": 0, "segments": []}
+    layout = bounded_json(index, 8 * 1024 * 1024)
+    fields(layout, ("v", "first", "base", "segments"), ("pending",))
+    if layout["v"] != 1 or type(layout["first"]) is not int or layout["first"] < 0 or not isinstance(layout["segments"], list):
+        raise ValueError("invalid log layout")
+    end = layout["first"]
+    for segment in layout["segments"]:
+        fields(segment, ("file", "start", "end", "sha256", "size", "at"))
+        if (not isinstance(segment["file"], str) or not re.fullmatch(r"[a-f0-9]{32}\.gz", segment["file"]) or segment["start"] != end
+                or type(segment["size"]) is not int or not 0 < segment["size"] <= LOG_PART_BYTES
+                or segment["end"] != end + segment["size"] or not isinstance(segment["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", segment["sha256"])):
+            raise ValueError("invalid log segment")
+        end = segment["end"]
+    if type(layout["base"]) is not int or end != layout["base"]:
+        raise ValueError("noncontiguous log layout")
+    if layout.get("pending"):
+        pending = layout["pending"]
+        fields(pending, ("raw_sha256", "raw_size", "old_base"))
+        if (type(pending["old_base"]) is not int or type(pending["raw_size"]) is not int
+                or pending["old_base"] < layout["first"] or pending["raw_size"] <= 0
+                or pending["old_base"] + pending["raw_size"] != layout["base"]
+                or not isinstance(pending["raw_sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", pending["raw_sha256"])):
+            raise ValueError("invalid pending log archive")
+        # Validate the entire new generation before removing any original bytes.
+        digest, size = hashlib.sha256(), 0
+        for segment in layout["segments"]:
+            if segment["end"] <= pending["old_base"]: continue
+            if segment["start"] < pending["old_base"]: raise ValueError("invalid archive boundary")
+            check_log_segment(parts, segment)
+            with gzip.open(parts / segment["file"], "rb") as stream:
+                for chunk in iter(lambda: stream.read(1048576), b""):
+                    digest.update(chunk); size += len(chunk)
+        if size != pending["raw_size"] or digest.hexdigest() != pending["raw_sha256"]:
+            raise ValueError("pending archive integrity failure")
+        raw = log_receipt_raw(path)
+        if raw["bytes"] == pending["raw_size"] and raw["sha256"] == pending["raw_sha256"]:
+            with path.open("wb") as stream:
+                stream.flush(); os.fsync(stream.fileno())
+        elif raw["bytes"]:
+            raise ValueError("log changed during interrupted archive; refusing to truncate")
+        layout.pop("pending")
+        write_atomic(index, canonical(layout))
+        log_sync_directory(index.parent)
+    return layout
+
+
+def log_receipt_raw(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("log must be a regular file: " + str(path))
+    digest, size = hashlib.sha256(), 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1048576), b""):
+            digest.update(chunk); size += len(chunk)
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def check_log_segment(parts: Path, segment: dict):
+    path = parts / segment["file"]
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("log segment must be a regular file")
+    key = (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, segment["sha256"])
+    if key in _LOG_CHECKED:
+        return
+    digest, size = hashlib.sha256(), 0
+    with gzip.open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(min(1048576, LOG_PART_BYTES + 1 - size))
+            if not chunk: break
+            digest.update(chunk); size += len(chunk)
+            if size > LOG_PART_BYTES: raise ValueError("oversized log segment")
+    if size != segment["size"] or digest.hexdigest() != segment["sha256"]:
+        raise ValueError("log segment integrity failure")
+    if len(_LOG_CHECKED) >= 128: _LOG_CHECKED.clear()
+    _LOG_CHECKED[key] = True
+
+
+class LogView(io.RawIOBase):
+    def __init__(self, path, layout):
+        super().__init__()
+        self.path, self.layout = path, layout
+        self.position = layout["first"]
+        self.size = layout["base"] + path.stat().st_size
+        self.ends = [segment["end"] for segment in layout["segments"]]
+        self.source, self.selected = None, None
+
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.position
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence not in (os.SEEK_SET, os.SEEK_CUR, os.SEEK_END): raise ValueError("invalid seek mode")
+        target = offset if whence == os.SEEK_SET else self.position + offset if whence == os.SEEK_CUR else self.size + offset
+        if target < self.layout["first"]: raise ValueError("log cursor expired; first_cursor=" + str(self.layout["first"]))
+        self.position = target
+        return target
+
+    def readinto(self, buffer):
+        if self.position >= self.size: return 0
+        index = bisect.bisect_right(self.ends, self.position)
+        if index < len(self.ends):
+            segment = self.layout["segments"][index]
+            start, end = segment["start"], segment["end"]
+            path = log_paths(self.path)[0] / segment["file"]
+            if self.selected != index: check_log_segment(log_paths(self.path)[0], segment)
+        else:
+            start, end, path = self.layout["base"], self.size, self.path
+        if self.selected != index:
+            if self.source: self.source.close()
+            self.source = gzip.open(path, "rb") if index < len(self.ends) else path.open("rb")
+            self.selected = index
+        self.source.seek(self.position - start)
+        data = self.source.read(min(len(buffer), end - self.position))
+        if not data and self.position < end: raise ValueError("log data truncated")
+        buffer[:len(data)] = data; self.position += len(data)
+        return len(data)
+
+    def close(self):
+        if self.source: self.source.close()
+        super().close()
+
+
+@contextmanager
+def open_log(path: Path, mode="rb", encoding="utf-8", errors="strict"):
+    if mode not in ("r", "rb"): raise ValueError("log view is read-only")
+    if path.is_symlink() or not path.is_file(): raise ValueError("log must be a regular file")
+    with file_lock(log_paths(path)[2]):
+        stream = io.BufferedReader(LogView(path, log_layout(path)))
+        if mode == "r": stream = io.TextIOWrapper(stream, encoding=encoding, errors=errors)
+        try: yield stream
+        finally: stream.close()
+
+
+def compact_log(path: Path, layout=None) -> dict:
+    """Caller holds the log lock and has excluded noncooperative writers."""
+    parts, index, _ = log_paths(path)
+    layout = layout or log_layout(path)
+    original = log_receipt_raw(path)
+    if not original["bytes"]: return layout
+    # An initial committed index distinguishes uncommitted staging files after a
+    # crash. Unreferenced parts never contribute bytes to the logical stream.
+    if not index.exists():
+        write_atomic(index, canonical(layout))
+        log_sync_directory(index.parent)
+    parts.mkdir(exist_ok=True)
+    retained = {row["file"] for row in layout["segments"]}
+    for candidate in parts.iterdir():
+        if re.fullmatch(r"[a-f0-9]{32}\.gz(?:\.tmp)?", candidate.name) and candidate.name not in retained:
+            candidate.unlink()
+    segments, position = [], layout["base"]
+    with path.open("rb") as source:
+        while True:
+            data = source.read(LOG_PART_BYTES)
+            if not data: break
+            name = uuid.uuid4().hex + ".gz"
+            temporary = parts / (name + ".tmp")
+            with temporary.open("xb") as output:
+                with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as zipped: zipped.write(data)
+                output.flush(); os.fsync(output.fileno())
+            os.replace(temporary, parts / name)
+            segments.append({"file": name, "start": position, "end": position + len(data), "size": len(data),
+                             "sha256": hashlib.sha256(data).hexdigest(), "at": now()})
+            position += len(data)
+    if log_receipt_raw(path) != original: raise ValueError("log changed while archiving")
+    log_sync_directory(parts)
+    log_sync_directory(index.parent)
+    layout = {**layout, "base": position, "segments": layout["segments"] + segments,
+              "pending": {"raw_sha256": original["sha256"], "raw_size": original["bytes"], "old_base": layout["base"]}}
+    write_atomic(index, canonical(layout))
+    log_sync_directory(index.parent)
+    return log_layout(path)  # Journal recovery safely clears the archived raw generation.
+
+
+def log_tail(path: Path, count=20, byte_limit=65536) -> list[str]:
+    if count < 0 or count > 1000: raise ValueError("log tail count must be 0..1000")
+    if not count: return []
+    with open_log(path) as stream:
+        first = stream.tell(); stream.seek(0, os.SEEK_END)
+        start = max(first, stream.tell() - byte_limit)
+        partial = False
+        if start > first:
+            stream.seek(start - 1); partial = stream.read(1) != b"\n"
+        stream.seek(start); data = stream.read(byte_limit)
+    lines = data.decode("utf-8", "replace").splitlines()
+    return (lines[1:] if partial else lines)[-count:]
+
+
 def append_jsonl(p: Path, obj: dict) -> None:
     if p.name == "registry.jsonl":
         return registry_append(p.parent, obj)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    if p.name in LOG_COOPERATIVE:
+        with file_lock(log_paths(p)[2]):
+            layout = log_layout(p)
+            if p.exists() and p.stat().st_size >= LOG_ROLL_BYTES: compact_log(p, layout)
+            with p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n"); f.flush(); os.fsync(f.fileno())
+    else:
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n"); f.flush(); os.fsync(f.fileno())
 
 
 def read_jsonl(p: Path) -> list[dict]:
     if not p.exists():
         return []
     out = []
-    for line in p.read_text("utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            pass
+    with open_log(p, "r", errors="replace") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line: continue
+            try: out.append(json.loads(line))
+            except ValueError: pass
     return out
 
 
@@ -1002,7 +1218,7 @@ def is_worker_state(path: Path, cwd: Path, h: Path) -> bool:
     if path == cwd or cwd not in path.parents:
         return False
     relative = path.relative_to(cwd)
-    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues", "history"} or (
+    return relative.parts[0] in {"jobs", "notices", "plans", "requests", "leases", "captures", "queues", "history"} or relative.parts[0].startswith("pipeline.jsonl.") or (
         len(relative.parts) == 1 and (
             path.name in {"config.json", "config.lock", "registry.jsonl", "registry.lock", "pipeline.jsonl", "fallback.log", "dashboard.html"}
             or path.name.startswith(("agent.", "patrol.", "serve."))))
@@ -3973,14 +4189,8 @@ def daemon_loop(h: Path, name: str, options: dict, instance=None) -> int:
 def daemon_recent(path: Path, count: int) -> list:
     if not path.exists():
         return []
-    with path.open("rb") as stream:
-        size = stream.seek(0, os.SEEK_END)
-        stream.seek(max(0, size - 65536))
-        lines = stream.read(65536).splitlines()
-    if size > 65536:
-        lines = lines[1:]
     rows = []
-    for line in lines[-count:]:
+    for line in log_tail(path, count):
         try:
             rows.append(json.loads(line))
         except (ValueError, UnicodeError):
@@ -4017,19 +4227,6 @@ def save_patrol_defaults(h: Path, interval: int | None, stall: int | None) -> No
             updates["patrol." + key] = value
     if updates:
         update_config_values(h, updates)
-
-
-def trim_jsonl(p: Path, keep: int = 400, min_bytes: int = 262144) -> None:
-    """progress.jsonl 长期跑会长大：超过阈值就只留最后 keep 行。"""
-    try:
-        if p.stat().st_size < min_bytes:
-            return
-        lines = p.read_text("utf-8", errors="replace").splitlines()
-        if len(lines) <= keep:
-            return
-        p.write_text("\n".join(lines[-keep:]) + "\n", "utf-8")
-    except Exception:
-        pass
 
 
 def patrol_pid(h: Path):
@@ -4116,7 +4313,6 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
                "idle_s": idle, "phase": phase, "last": brief(last, 160),
                "session_id": m.get("session_id")}
         append_jsonl(d / "progress.jsonl", row)
-        trim_jsonl(d / "progress.jsonl")
         rows.append(row)
         if idle > stall and not _noticed_recently(h, m.get("owner") or "main", m["job"], "job_stalled", stall):
             put_notice(h, {
@@ -4174,12 +4370,13 @@ def cmd_progress(a) -> int:
     """某个 job 的进度历史（patrol 每分钟一行），用来看速度/卡顿趋势。"""
     h = home(a)
     d = job_dir(h, a.job)
-    rows = read_jsonl(d / "progress.jsonl")
+    if not 1 <= a.n <= 1000: die("progress -n must be 1..1000")
+    rows = daemon_recent(d / "progress.jsonl", a.n)
     if not rows:
         print("no patrol samples yet（确保 patrol 在跑：sw patrol start 或任意 dispatch）")
         return 0
     for r in rows[-a.n:]:
-        print(f"{r['ts']} idle={r['idle_s']:>5}s {r.get('phase','')} | {r.get('last','')}")
+        print(f"{r.get('ts', '?')} idle={str(r.get('idle_s', '?')):>5}s {r.get('phase','')} | {r.get('last', r.get('error', ''))}")
     return 0
 
 
@@ -6630,6 +6827,68 @@ def history_compact(h: Path, apply=False, prune=False, keep=8, days=7) -> dict:
         return result
 
 
+def diagnostic_log(h: Path, value: str) -> Path:
+    relative = Path(value)
+    allowed = value in ("pipeline.jsonl", "patrol.jsonl", "queues/scheduler-errors.jsonl") or (
+        len(relative.parts) == 3 and relative.parts[0] == "jobs" and relative.parts[2] == "progress.jsonl")
+    if not allowed or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("select a cooperative diagnostic log: pipeline.jsonl, patrol.jsonl, queues/scheduler-errors.jsonl, jobs/JOB/progress.jsonl")
+    path = h
+    for part in relative.parts:
+        path = path / part
+        if path.is_symlink(): raise ValueError("log path must not contain symlinks")
+    if not path.is_file(): raise ValueError("log does not exist: " + str(path))
+    return path
+
+
+def cmd_logs(a) -> int:
+    h = home(a)
+    path = diagnostic_log(h, a.file)
+    if a.out:
+        output = Path(a.out).expanduser().resolve()
+        # Reports under the state root belong in history, never over live state.
+        if (output == h or h in output.parents) and (output.parent != h / "history" or not re.fullmatch(r"logs-[a-zA-Z0-9_-]+\.json", output.name)):
+            raise ValueError("reports inside SW_HOME must use history/logs-NAME.json")
+    if a.cursor < 0 or not 1 <= a.limit <= 65536: raise ValueError("cursor must be nonnegative; limit must be 1..65536 bytes")
+    if a.bg and a.action != "compact": raise ValueError("--bg requires compact")
+    if a.bg:
+        directory = h / "history"
+        directory.mkdir(exist_ok=True)
+        output = Path(a.out).expanduser().resolve() if a.out else directory / ("logs-" + uuid.uuid4().hex + ".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        argv = ["logs", "compact", "--file", a.file, "--out", str(output)]
+        if a.apply: argv.append("--apply")
+        result = {"pid": _spawn_bg(h, argv, output.with_suffix(".log")), "file": str(output)}
+    else:
+        try:
+            with file_lock(log_paths(path)[2]):
+                layout = log_layout(path)
+                raw_bytes = path.stat().st_size
+                if a.action == "compact" and a.apply:
+                    layout = compact_log(path, layout)
+                result = {"file": a.file, "first_cursor": layout["first"],
+                          "end_cursor": layout["base"] + path.stat().st_size, "segments": len(layout["segments"]),
+                          "raw_bytes": path.stat().st_size,
+                          "compressed_bytes": sum((log_paths(path)[0] / row["file"]).stat().st_size for row in layout["segments"]),
+                          "retention": "all", "state": "ok"}
+                if a.action == "compact": result.update(applied=a.apply, candidate_bytes=raw_bytes)
+                if a.action == "read":
+                    with io.BufferedReader(LogView(path, layout)) as stream:
+                        stream.seek(a.cursor)
+                        data = stream.read(a.limit)
+                        result.update(cursor=stream.tell(), bytes=len(data), text=data.decode("utf-8", "replace"))
+        except (OSError, ValueError) as error:
+            if a.out:
+                output = Path(a.out).expanduser(); output.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(output, json.dumps({"state": "error", "error": str(error), "file": a.file, "ended": now()}))
+            raise
+        if a.out:
+            output = Path(a.out).expanduser(); output.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(output, json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_history(a) -> int:
     h = home(a)
     if a.action == "status":
@@ -6987,6 +7246,15 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--owner", default=None)
     sp.add_argument("--cursor", type=int, default=0)
     sp.add_argument("--limit", type=int, default=100)
+
+    sp = add("logs", cmd_logs, "诊断 / 进度日志分段压缩与有界读取，保留全部历史和逻辑字节游标")
+    sp.add_argument("action", choices=["status", "read", "compact"])
+    sp.add_argument("--file", required=True, help="SW_HOME 下的诊断日志相对路径")
+    sp.add_argument("--cursor", type=int, default=0)
+    sp.add_argument("--limit", type=int, default=65536, help="最多返回 65536 字节；UTF-8 边界可能出现替换字符，游标仍按原始字节")
+    sp.add_argument("--apply", action="store_true")
+    sp.add_argument("--bg", action="store_true")
+    sp.add_argument("--out", default=None)
 
     sp = add("history", cmd_history, "事件分段压缩与受保护的显式清理，游标跨压缩保持稳定")
     sp.add_argument("action", choices=["status", "compact"])

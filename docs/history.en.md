@@ -52,4 +52,22 @@ Event cleanup removes only an oldest contiguous segment prefix, after all condit
 
 Deletion is opt-in. Without --apply the command previews its selections; unchanged state yields the same segments on application. Cleanup changes neither agent cursors nor notice content. Queries into deleted ranges explicitly expire; use history status first_cursor to choose a new starting point.
 
-Notice indexes, read-body compaction and deferred delivery are described in the [notification guide](notifications.en.md). General log rolling, orphan command recovery and panel pagination remain on the [acceptance ledger](integration-plan.md). Per-round execution/gate/review results are retained; complete historical raw gate-log retention still needs unified maintenance.
+## Diagnostic and progress logs
+
+```bash
+sw logs status --file jobs/JOB/progress.jsonl
+sw logs read --file jobs/JOB/progress.jsonl --cursor 0 --limit 65536
+sw logs compact --file jobs/JOB/progress.jsonl                 # preview
+sw logs compact --file jobs/JOB/progress.jsonl --apply --bg    # background
+sw progress JOB -n 20
+```
+
+Supported paths are `pipeline.jsonl`, `patrol.jsonl`, `queues/scheduler-errors.jsonl` and `jobs/JOB/progress.jsonl`. Current writers and maintenance share a per-log lock. Once the raw tail reaches 1 MiB, the next append archives it into gzip segments of at most 8 MiB uncompressed each. Progress no longer discards all but the last 400 rows. All history is retained by default; notices, event consumer positions and job results are unchanged.
+
+The original path holds only the active tail. Preserve its `.parts/` directory and `.index.json` together. `logs read` returns at most 65536 original bytes with a stable logical byte cursor across rotation. UTF-8 fragments may display replacement characters; cursor arithmetic still counts original bytes. Progress and daemon status read at most the last 64 KiB and show at most 1000 rows; use cursor reads for older samples or unusually long lines.
+
+Compression verifies durable segments before committing its journal and clearing the archived tail. Recovery handles interruption between commits; corrupt segments or an unexpectedly changed raw tail prevent truncation. Uncommitted staging files are ignored by readers and removed by the next compaction. Use `--bg` for large files: the returned file holds the maintenance result, including state=error for processing failures. An `--out` inside SW_HOME must be `history/logs-NAME.json` to avoid overwriting task state.
+
+Stop old agent/patrol/queue processes and other old CLI writers sharing SW_HOME before upgrading, then restart after updating. Old writers do not honor this lock or logical layout and must not be mixed. Diagnostic segments are not automatically pruned; job-local progress is deleted only by guarded job pruning. Worker events, stderr, raw gate/review output and daemon logs held open as stdout are outside this command's compression scope and remain independently retained per round/attempt. Continuous output still consumes disk; monitor available space.
+
+See [notifications](notifications.en.md) for delivery/body maintenance and [recovery](quality-recovery.en.md) for retained execution logs and orphan handling. Raw execution-stream compression, combined long-running load and panel pagination remain on the [acceptance ledger](integration-plan.md).

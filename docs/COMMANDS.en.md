@@ -80,6 +80,8 @@ SQLite is authoritative; legacy JSONL imports transactionally. Invalid input or 
 | Command | Purpose |
 |---|---|
 | `sw history status` | Available cursor range, active bytes, compressed segments and consumer position |
+| `sw logs status/read --file jobs/JOB/progress.jsonl [--cursor 0 --limit 65536]` | Diagnostic/progress log pages using original byte cursors, including archived segments |
+| `sw logs compact --file patrol.jsonl [--apply] [--bg]` | Preview by default; archive cooperative diagnostic logs under their lock, retaining all history |
 | `sw history compact [--apply] [--bg]` | Preview by default; segment/gzip compression preserving logical byte cursors |
 | `sw history compact --prune --keep-segments 8 --days 7 [--apply] [--bg]` | Remove only consumed oldest prefix segments without retained-job/unread-notice protection |
 | `sw prune --days 7 --keep 20 [--dry-run]` | Guarded job cleanup retaining the newest N terminal jobs; corrupt notices prevent deletion |

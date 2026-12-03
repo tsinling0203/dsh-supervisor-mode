@@ -59,4 +59,22 @@ prune 保留活跃、验收 / 审查中、未知执行、固定、未确认通�
 
 默认不自动删除历史。没有 --apply 的清理是预览；现场不变时，预览与执行选择相同分段。清理不修改 agent 游标，不删除通知内容。已删除范围内的查询游标明确报 expired，使用 `history status` 的 first_cursor 显式选择新起点，不能假装该历史仍在。
 
-通知索引、已读正文维护与待投递恢复见[通知指南](notifications.md)。通用日志滚动、孤儿命令恢复和面板分页仍在[融合验收账本](integration-plan.md)中继续实施。当前接口保留每轮执行、gate 与审查的结果；原始 gate 日志的完整长期保留还需后续统一维护。
+## 诊断与进度日志
+
+```bash
+sw logs status --file jobs/JOB/progress.jsonl
+sw logs read --file jobs/JOB/progress.jsonl --cursor 0 --limit 65536
+sw logs compact --file jobs/JOB/progress.jsonl                # 预览
+sw logs compact --file jobs/JOB/progress.jsonl --apply --bg   # 后台压缩
+sw progress JOB -n 20
+```
+
+支持 `pipeline.jsonl`、`patrol.jsonl`、`queues/scheduler-errors.jsonl` 和 `jobs/JOB/progress.jsonl`。新版本写入者与维护共用每个日志的锁；原始尾部达到 1 MiB 后，在下一次追加前分段 gzip 压缩，每段原文不超过 8 MiB。旧进度不再截断为最后 400 行。所有历史默认保留，不改通知、事件消费者或任务结果。
+
+原路径只保存活动尾部；`.parts/` 与 `.index.json` 一起构成完整日志，不要单独拷贝或删除。`logs read` 最多返回 65536 个原始字节，cursor 是跨轮转稳定的逻辑字节位置；UTF-8 切分边界按替换字符展示，游标仍精确计字节。`progress` 和守护进程 status 最多读取末尾 64 KiB，最多展示 1000 行，因此超长单行或更早的样本需按游标读取。
+
+压缩先保存并校验分段，再提交写前日志，最后清空已保存的原始尾部。两次提交之间中断可恢复；发现分段损坏或原始尾部被其他写入者修改时拒绝截断。准备中但未提交的文件不纳入查询，下一次压缩清除这些临时副本。大文件使用 `--bg`，返回的 file 保存维护结果；处理失败时记录 state=error。`--out` 位于 SW_HOME 内时只能选 `history/logs-NAME.json`，防止覆盖任务状态。
+
+升级前先停止使用同一 SW_HOME 的旧 agent / patrol / queue 和其他旧版 CLI，更新后再启动；旧版写入者不认识新锁和逻辑布局，不能混用。默认不会清理诊断压缩段；任务内进度随受保护的 job prune 一并删除。worker 事件、stderr、gate / review 原始输出和仍持有 stdout 的守护进程日志不在此命令的压缩范围，避免截断活跃证据。它们仍按轮次 / 执行独立保留，持续输出仍会占用磁盘，需要监控空间。
+
+通知索引、正文维护与投递恢复见[通知指南](notifications.md)，独立执行日志及孤儿恢复见[恢复指南](quality-recovery.md)。原始执行流压缩、整体长期负载与面板分页仍在[融合验收账本](integration-plan.md)中继续实施。

@@ -109,6 +109,8 @@ HTTP and independent daemons have separate lifetime leases and verified instance
 
 After compression, registry is the active tail; the agent and event API use stable logical byte cursors across segments. Maintenance journals switches before replacing active data and protects consumer positions, retained jobs and unread notices. Dependency admission and activation recheck current file, review and origin receipts. See the [maintenance guide](history.en.md).
 
+Diagnostic/progress logs combine an active tail, `.parts/` gzip segments and an `.index.json` logical layout. A per-log lock and verified write-ahead commit precede clearing archived raw bytes. `logs read` preserves cursors across compression; status/progress read bounded tails. Raw worker/gate execution streams remain independently retained and outside this rotation policy.
+
 ## 5. Engines
 
 | provider | engine | model | effort | use |
