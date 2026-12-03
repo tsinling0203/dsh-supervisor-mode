@@ -14,6 +14,8 @@ With explicit `autoInstallAssets: false`, the Host runs the preinstalled `SW_HOM
 
 ## Service ownership
 
+The client factory registers under the package name `dsh-supervisor-mode`; both halves declare Connection. The workbench calls authenticated `/api/dsh-supervisor/read` RPC. The Host proxies only its own overview/job/events after checking state root, version, port and keepalive configuration. Browsers no longer connect to their own 8766, and custom Host ports need no client edit. Connection's owner-only exact Fetch route carries bounded reads, never writes or arbitrary destination URLs. See the [workbench guide](workbench.en.md).
+
 The Host owns the actual `_serve` child instead of a launcher that immediately exits. Readiness requires `/health.json` with matching state root, port, CLI SHA-256 and keepalive configuration.
 
 - Owned service: disposal closes its lifecycle pipe and signals only this child, escalating to KILL if necessary.
@@ -76,4 +78,12 @@ Panel keepalive outcomes, including version/identity failures, are persisted in 
 
 The same native records were subsequently used to start an older agent from the earlier runtime snapshot. Current CLI refused automatic reuse, then explicitly upgraded the matching instance while retaining its custom 0.2-second interval and cursor. The original verification receipt remained current, with one worker round and one completion notice.
 
-On 2026-12-02 a native ali DSF check used a temporary Host context with real Node/Python/DSH processes. After readiness, it started a worker and disposed the Host while that worker was running. HTTP stopped, while the worker delivered `host-worker.txt=ok` with exit 0 and first-round verified/gate pass. Actual DSH plugin activation/disposal and panel behavior still require final host integration; temporary-context tests do not replace that evidence.
+On 2026-12-02 a native ali DSF check used a temporary Host context with real Node/Python/DSH processes. After readiness, it started a worker and disposed the Host while that worker was running. HTTP stopped, while the worker delivered `host-worker.txt=ok` with exit 0 and first-round verified/gate pass.
+
+On 2026-12-03, **actual DSH 0.2.1-rc.2 Web** booted the package and supervisor preset from an independent DSH_HOME profile. It first reproduced an incorrect client factory ID preventing the entire Web UI from booting. After fixing registration, actual module loading, session slot props and Connection reads passed. The overview used a non-default port; the browser made no reads to its own 8766, and unauthenticated bridge access returned 401.
+
+The main session's missing-credential error only materialized the real conversation UI and made no paid model call. The actual worker explicitly used `qwen / deepseek-v4.1-flash / high`, waiting for a release file in its private workspace. Shutting down the actual DSH Host closed its overview while the same native worker engine remained alive. After release, it delivered `a.txt=ok`, observed exit 0 and first-round verified/gate pass with valid raw-stream and verification receipts.
+
+The private profile then removed the bundle and cold-restarted: the boot graph contained no client module, overview was absent, and assets/worker records remained. Re-enabling and cold-restarting restored the actual panel's same owner/job/observed exit/gate/events. There was still one round and one unread completion notice; reads neither rewrote job metadata nor created/moved an agent cursor. Presets were never hot-applied and the user's running DSH was untouched. Temporary Host/browser processes were stopped. Evidence is in `/tmp/sw-dsh-host-report.json`.
+
+This validates actual Web hosting on macOS. Desktop IPC, other machines and other operating systems still require their environments. The read bridge does not claim ACP, permission dialogs or live steering.

@@ -14,7 +14,7 @@
   - [qiqll/dsh-task-suite](https://github.com/qiqll/dsh-task-suite/tree/15f3e1af1f49db94a3fa22ed971b1bbd74d81ed5)：
     `lib/verify.js`、`lib/accept.js`、`lib/filesnapshot.js` 的测试改弱审计、基线比较、文件快照与显式恢复思路。
   - [Chenpi-Sakura/harness-supervisor](https://github.com/Chenpi-Sakura/harness-supervisor/tree/b67ab392e5e8a08f46d4d727a2aaa2708772d5e7)：
-    `src/store.ts`、`src/supervisor.ts`、`src/util/process.ts`、`src/dsh-host-lifecycle.ts` 的事件恢复、请求幂等、通知确认、记录维护、进程身份与宿主生命周期思路。
+    `src/store.ts`、`src/supervisor.ts`、`src/util/process.ts`、`src/dsh-host-lifecycle.ts` 的事件恢复、请求幂等、通知确认、记录维护、进程身份与宿主生命周期思路；`packages/dsh-plugin/src/bridge.js`、`client.cjs` 的 Connection 认证路由与当前 Host 读取思路。
   本仓库不引入这两个项目的运行依赖。上游版权与共同的 MIT 许可文本保留如下。
 - 运行需要 **DeepSeek Harness（DSH）**：https://github.com/deepseek-ai
   本仓库不含 DSH 任何代码，只通过其公开插件 / preset / 工具接口工作。

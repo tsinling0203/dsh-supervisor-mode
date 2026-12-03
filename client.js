@@ -1,11 +1,11 @@
 // Read-only Workers workbench. All actions are explicit CLI commands.
 window.__ModuleLoader__.load({
-  id: '@local/dsh-workers-panel',
+  id: 'dsh-supervisor-mode',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useRef } = React
-    const BASE = 'http://127.0.0.1:8766'
+    let read
     const T = {
       text: 'var(--dsw-alias-label-primary, #e3e8ef)', dim: 'var(--dsw-alias-label-secondary, #a2aec0)',
       line: 'var(--dsw-alias-border-l1, #303948)', surface: 'var(--dsw-alias-bg-layer-1, #141923)',
@@ -26,15 +26,13 @@ window.__ModuleLoader__.load({
       if (job.verdict === 'fail' || job.review === 'fail' || ['failed', 'error', 'timeout', 'stalled'].includes(job.outcome)) return T.bad
       return job.state === 'verified' ? T.ok : T.dim
     }
-    function url(path, params) {
-      const target = new URL(BASE + path)
-      for (const [key, value] of Object.entries(params || {})) if (value !== null && value !== undefined) target.searchParams.set(key, value)
-      return target.href
-    }
     async function request(path, params, signal) {
-      const response = await fetch(url(path, params), { cache: 'no-store', signal })
-      const data = await response.json()
-      if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`)
+      if (!read) throw new Error('DSH Connection 尚未就绪')
+      const resource = { '/overview.json': 'overview', '/job.json': 'job', '/events.json': 'events' }[path]
+      const response = await read(resource, params, signal)
+      if (!response.ok) throw new Error(response.error && response.error.message || 'Host 读取失败')
+      const data = response.value
+      if (!data || data.error) throw new Error(data && data.error || 'Host 返回空记录')
       if (path === '/overview.json' && (!data.ok || !data.counts || !Array.isArray(data.jobs) || !data.page || !data.unread)) throw new Error('服务响应版本不匹配，请更新并重启 sw serve')
       if (path === '/job.json' && (!data.commands || typeof data.commands !== 'object')) throw new Error('任务证据响应格式错误')
       if (path === '/events.json' && (!Array.isArray(data.events) || !Number.isInteger(data.cursor))) throw new Error('事件响应格式错误')
@@ -68,7 +66,7 @@ window.__ModuleLoader__.load({
       return { ...state, refresh: () => setRevision(n => n + 1) }
     }
     function ResourceError({ error }) {
-      return error ? h('p', { role: 'alert', style: { color: T.bad, overflowWrap: 'anywhere' } }, '读取失败：', error, '。检查 sw serve；此处显示的旧数据可能已过期。') : null
+      return error ? h('p', { role: 'alert', style: { color: T.bad, overflowWrap: 'anywhere' } }, '读取失败：', error, '。检查 DSH Host 服务；此处显示的旧数据可能已过期。') : null
     }
     function Evidence({ job, owner }) {
       const [tab, setTab] = useState('result')
@@ -194,8 +192,9 @@ window.__ModuleLoader__.load({
         scopeControl: sid ? button(global ? '切回当前会话' : '查看全部会话', () => setGlobal(old => !old)) : badge('未收到会话 ID；全局视图', T.warn) })
     }
     return {
-      inject: ['slots'],
+      inject: ['slots', 'connection'],
       apply(ctx) {
+        read = (resource, params, signal) => ctx.connection.rpc.call('/api', 'dsh-supervisor/read', { resource, params }, signal)
         ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'workers-panel', order: 30, label: 'Workers',
         }, WorkersEntry))

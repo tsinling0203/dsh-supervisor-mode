@@ -90,19 +90,19 @@ text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 <rect id="periodic-checks" x="896" y="832" width="320" height="152" rx="12" fill="#f7f4fc" stroke="#b8a8d1" stroke-width="1.5"/>
 <text x="920" y="864" class="heading">定时检查 · sw patrol</text>
 <text x="920" y="892" class="body">默认每 120 秒采样进度与进程</text>
-<text x="920" y="920" class="body">进程退出 → reap 并写回状态</text>
+<text x="920" y="920" class="body">核验退出凭据后恢复状态</text>
 <text x="920" y="947" class="small">默认 10 分钟无新事件 → 告警</text>
-<text x="920" y="969" class="small">写 progress.jsonl / stalled 事件</text>
+<text x="920" y="969" class="small">写 progress.jsonl / 停滞告警</text>
 <text x="224" y="1038" class="label" style="fill:#237b68" text-anchor="middle">完成 / 审查结果</text>
 <text x="640" y="1038" class="label" style="fill:#b15b31" text-anchor="middle">失败与修正差异</text>
 <text x="1056" y="1038" class="label" style="fill:#7661a5" text-anchor="middle">停滞 / 进程退出</text>
 <rect id="notices" x="64" y="1064" width="1152" height="84" rx="12" fill="#f1faf6" stroke="#96bfaf" stroke-width="1.5"/>
-<text x="88" y="1096" class="heading">反馈到主会话 · notices/&lt;owner&gt;.jsonl</text>
+<text x="88" y="1096" class="heading">反馈到主会话 · notices/index.sqlite3 + 待投递记录</text>
 <text x="88" y="1125" class="body">sw inbox 读取完成、错误与巡检告警；detached 任务配合后台 sw wait 等待终态，由 DSH job 通知主会话</text>
 <text x="16" y="705" class="label" style="fill:#237b68" text-anchor="middle" transform="rotate(-90 16 705)">读取通知 → 判断差异 → 验收 / 续跑 / 取消</text>
 <rect id="panel" x="64" y="1208" width="1152" height="80" rx="12" fill="#f7f9fc" stroke="#d5deea" stroke-width="1.5"/>
-<text x="88" y="1239" class="heading">定时观测 · sw serve → Workers 面板 / HTML 看板</text>
-<text x="88" y="1267" class="body">读取任务记录；Workers 面板展开时每 2 秒刷新，收起时每 5 秒刷新；面板请求触发守护进程保活</text>
+<text x="88" y="1239" class="heading">定时观测 · Workers 面板经 DSH Connection → Host → sw serve</text>
+<text x="88" y="1267" class="body">认证连接读取当前 Host；面板展开每 3 秒刷新、收起每 8 秒刷新；默认触发守护进程保活</text>
 <text x="1268" y="1035" class="small" text-anchor="middle" transform="rotate(-90 1268 1035)">读取任务记录 → 更新面板</text>
 <text x="64" y="1324" class="small">事件与错误处置同属 sw agent；主会话读取通知；后台 sw run 完成时由 DSH job 通知主会话。</text>
 </svg>

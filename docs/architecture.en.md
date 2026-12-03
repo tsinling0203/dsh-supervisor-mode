@@ -14,7 +14,7 @@
 - Error feedback includes execution failures, timeouts, failed gates, and optional review failures. `sw agent` calls `sw continue` according to pipeline rules and round limits, sending corrections back to the worker for another execution and verification round.
 - Periodic patrol checks progress, event age and liveness every 120 seconds by default. It reconciles observed exits and alerts on missing evidence without guessing stalled or redispatching work.
 - The main session reads notices through `sw inbox` and checks status with `sw brief` / `sw status`. Detached tasks use a background `sw wait` to wait for a terminal state, with completion reported by that DSH background job.
-- The panel reads records through `sw serve`, refreshing every 2 seconds when open and every 5 seconds when closed. Panel requests also trigger keepalive for `patrol` and `agent`.
+- The panel reads through authenticated DSH Connection RPC → current Host → that Host's `sw serve`, refreshing every 3 seconds when open and every 8 seconds when closed. It never reads the browser's own loopback service. Default service requests still maintain `patrol` and `agent`.
 
 Event consumption and error handling run in the same `sw agent` process. Automatic reviews and automatic retries for stalled tasks are disabled by default. Processing follows the `pipeline` configuration.
 

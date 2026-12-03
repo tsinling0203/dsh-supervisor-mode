@@ -92,6 +92,28 @@ test('concurrent installs converge on one verified immutable snapshot', async t 
   assert.deepEqual(await readFile(results[0].sw), await readFile(cli))
 })
 
+test('Connection bridge registers for the Host lifetime and reads its actual service', async t => {
+  const f = await fixture(t), port = await freePort(), effects = [], routes = []
+  let removed = false
+  const ctx = {
+    effect: effect => { effects.push(effect()) },
+    connection: { fetch: { register: route => { routes.push(route); return async () => { removed = true } } } },
+    logger: { info() {}, warn() {} },
+  }
+  f.cleanups.push(async () => { for (const dispose of effects.splice(0).reverse()) await dispose() })
+  await apply(ctx, { port, keepalive: false })
+  assert.equal(routes.length, 1)
+  const request = new Request('http://host/api/dsh-supervisor/read', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId: 'owned', method: 'dsh-supervisor/read', payload: { resource: 'overview', params: { owner: 'session' } } }) })
+  const response = await routes[0].fetch(request)
+  const result = await response.json()
+  assert.equal(result.result.ok, true)
+  assert.equal(result.result.value.home, f.workers)
+  for (const dispose of effects.splice(0).reverse()) await dispose()
+  assert.equal(removed, true)
+  assert.equal(await health(port), null)
+})
+
 test('manual installer honors SW_HOME and preserves existing configuration', async t => {
   const f = await fixture(t)
   await Promise.all(Array.from({ length: 2 }, () => execute('bash', [installer], { env: process.env, timeout: 20000 })))

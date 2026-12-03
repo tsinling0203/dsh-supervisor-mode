@@ -21,12 +21,17 @@ function fixture(fetch = () => { throw new Error('unexpected request') }) {
     useEffect: (effect, deps) => active.effects.push({ effect, deps }),
     useRef: value => ({ current: value }),
   }
-  const ctx = { slots: {
+  const ctx = { connection: { rpc: { call: async (channel, method, payload, signal) => {
+    assert.equal(channel, '/api'); assert.equal(method, 'dsh-supervisor/read')
+    const response = await fetch(payload, { signal })
+    const value = await response.json()
+    return response.ok ? { ok: true, value } : { ok: false, error: { message: value.error || `HTTP ${response.status}` } }
+  } } }, slots: {
     inject: (slot, register) => { assert.equal(slot, 'conversation.session.header.utilities'); register() },
     register: (options, component) => { Entry = component; return component },
   } }
   const context = {
-    window: { __ModuleLoader__: { load: definition => definition.factory(name => { assert.equal(name, 'react'); return React }).apply(ctx) } },
+    window: { __ModuleLoader__: { load: definition => { assert.equal(definition.id, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).name); definition.factory(name => { assert.equal(name, 'react'); return React }).apply(ctx) } } },
     URL, AbortController, fetch,
     setTimeout: (fn, delay) => { const id = ++serial; timers.set(id, { fn, delay }); return id },
     clearTimeout: id => timers.delete(id),
@@ -131,7 +136,7 @@ test('one in-flight poll, encoded owner, cleanup abort and ignored late response
   const node = f.entry({ sessionId: 'a&owner=evil' }).tree
   const rendered = f.render(node.type, { ...node.props, open: true })
   const cleanup = rendered.effects[0].effect()
-  assert.equal(new URL(target).searchParams.get('owner'), 'a&owner=evil')
+  assert.equal(target.params.owner, 'a&owner=evil')
   assert.equal(f.timers.size, 1) // deadline only, no overlapping interval
   const before = rendered.updates.length
   cleanup(); assert.equal(signal.aborted, true)

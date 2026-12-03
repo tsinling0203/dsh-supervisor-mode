@@ -28,6 +28,8 @@ Host 直接持有 `_serve` 的真实子进程，不再启动一个立即退出�
 
 ## 手动服务与排错
 
+客户端模块以包名 `dsh-supervisor-mode` 注册，Host / Client 都声明 Connection 依赖。工作台经 DSH 的认证 RPC 调用 `/api/dsh-supervisor/read`；Host 只代理自己的 overview / job / events，逐次核对本地服务的状态根 / 版本 / 端口 / 保活配置。浏览器不再连接自己的 8766，自定义 Host 端口无需修改 client.js。桥接复用 Connection 的 owner-only Exact Fetch 路由，不提供写操作，也不接收任意目标 URL。协议限制见[工作台指南](workbench.md)。
+
 ```bash
 sw serve --port 8766
 curl http://127.0.0.1:8766/health.json
@@ -76,4 +78,12 @@ sw patrol stop --instance <实例ID>
 
 随后在同一真实任务记录上，从先前的运行时快照启动旧版本 agent。当前 CLI 拒绝自动复用，再通过带实例 ID 的 restart 升级，保留自定义 0.2 秒间隔与原游标；原验收凭据仍有效，任务仍为一轮、完成通知仍为一条。
 
-2026-12-02 的原生 ali DSF 检查使用临时 Host 上下文与真实 Node / Python / DSH 进程：服务就绪后启动 worker，在其 running 阶段清理 Host，HTTP 服务退出而 worker 继续生成 `host-worker.txt=ok`，以退出码 0、首轮 verified / gate pass 完成。真实 DSH 插件启停和面板行为仍须结合最终宿主联调确认，不能用临时上下文测试替代这部分证据。
+2026-12-02 的原生 ali DSF 检查使用临时 Host 上下文与真实 Node / Python / DSH 进程：服务就绪后启动 worker，在其 running 阶段清理 Host，HTTP 服务退出而 worker 继续生成 `host-worker.txt=ok`，以退出码 0、首轮 verified / gate pass 完成。
+
+2026-12-03 又在独立 DSH_HOME 中实际启动 **DSH 0.2.1-rc.2 Web**，从 profile 加载本插件及监督模式。该检查首先发现旧客户端注册 ID 不匹配包名会阻断整个 Web 启动；修复后真实模块加载、会话插槽和 Connection 读取成功。使用非默认 overview 端口，浏览器没有向自己的 8766 发请求，未认证桥接请求返回 401。
+
+主会话的缺少凭据错误仅用于生成真实会话界面，没有付费模型调用。实际 worker 显式选择 `qwen / deepseek-v4.1-flash / high`，在私有工作目录等待 release；关闭真实 DSH Host 时，其 overview 退出，原 worker 引擎仍存活。释放等待后交付 `a.txt=ok`，实际退出 0、首轮 verified / gate pass，原始流与凭据有效。
+
+随后按“改配置 → 重启 → 验证”移除私有 profile 的插件 bundle，确认启动图不含该客户端、没有 overview 服务，而 worker、资产与记录保留；重新启用并冷启动，真实面板显示同一 owner / job / 原生退出 / gate / 事件。轮次仍为 1、未读完成通知仍为 1；查询没有改变 job 元数据，也没有创建或移动 agent 游标。未热应用 preset，未重启用户正在使用的 DSH。临时 Host / 浏览器已停止，报告保存在 `/tmp/sw-dsh-host-report.json`。
+
+这覆盖 macOS 上的实际 Web 宿主。桌面 IPC、跨机器和其他操作系统仍需对应环境验证；只读桥接不声称支持 ACP、权限对话或运行中 steering。

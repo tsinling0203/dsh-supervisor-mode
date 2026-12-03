@@ -81,7 +81,7 @@ sw config show
 - 依赖通过结论绑定当前文件。awaiting_verification / awaiting_review / awaiting_integration 表示凭据过期，检查后复验；开工前复查失败会 held / not_started，不要派替代 job。旧审查不能因一次复验就自动适用于新代码。
 - 历史用 `sw events --cursor` 读取，压缩后裸 registry 只是活动尾部。`sw history compact` 默认预览，`--apply --bg` 后台压缩，游标保持稳定；清理需显式 `--prune`。截断 / 校验错误不从 0 重放，过期游标须按 history status 明确选起点。维护细则见仓库 `docs/history.md`。
 - 诊断 / 进度用 `sw logs read --file jobs/JOB/progress.jsonl --cursor 0 --limit 65536`；原路径只是活动尾部，压缩段也要保留。`sw logs compact --file ... --apply --bg` 不删除旧内容，不处理 worker / gate 原始执行流；升级前先停旧版写入者，禁止直接清空日志腾空间。
-- Workers 工作台可切换会话 / 全局范围、翻页任务与事件、按轮次查看退出及验收证据。面板只读，展开详情不会执行 gate 或恢复；显示的终端命令必须明确执行。费用 / Token unknown 不能汇报为 0，历史通过记录也不能替代当前 `verify --check`。
+- Workers 工作台经 DSH Connection 读取当前 Host，可切换会话 / 全局范围、翻页任务与事件、按轮次查看退出及验收证据。面板只读，展开详情不会执行 gate 或恢复；显示的终端命令必须明确执行。费用 / Token unknown 不能汇报为 0，历史通过记录也不能替代当前 `verify --check`。
 - inbox 默认每页 100 条，按返回 cursor / has_more 翻页；`--ack` 只确认返回页，`--ack-id` 确认明确 ID。SQLite 是实时收件箱，旧 JSONL 只作迁移源。notice_pending / awaiting_notice 表示投递未完成，修复存储后 `sw notices flush`，不重跑 worker；备份与已读维护见 `docs/notifications.md`。
 
 ### 单任务派发与监督

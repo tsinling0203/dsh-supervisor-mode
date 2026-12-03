@@ -2,7 +2,7 @@
 
 **中文** · [English](architecture.en.md)
 
-最后更新：2026-12-02 · 由 `sw` CLI + 两个 Cordis bundle 组成
+最后更新：2026-12-03 · 由 `sw` CLI + Host / Client 插件与监督模式预设组成
 
 ## 1. 全景
 
@@ -14,7 +14,7 @@
 - 错误反馈包括执行失败、超时、gate 失败与可选审查 FAIL。`sw agent` 按 pipeline 配置和轮次上限调用 `sw continue`，将修正要求送回 worker，执行后再次验收。
 - 定时查看由 `sw patrol` 默认每 120 秒检查任务进度、事件更新时间与进程是否存活。退出有事实时对账恢复，证据不足写检查告警；不把失联猜成 stalled，也不重复派发。
 - 主会话通过 `sw inbox` 读取通知，使用 `sw brief` / `sw status` 查看当前状态。detached 任务配合后台 `sw wait` 等待终态，由该 DSH 后台 job 发出完成通知。
-- 面板通过 `sw serve` 读取记录，展开时每 2 秒刷新，收起时每 5 秒刷新。面板请求还会触发 `patrol` / `agent` 保活。
+- 面板通过 DSH Connection 认证 RPC → 当前 Host → 该 Host 的 `sw serve` 读取记录，展开时每 3 秒刷新，收起时每 8 秒刷新；不访问浏览器自己的回环地址。默认服务请求仍会触发 `patrol` / `agent` 保活。
 
 事件反馈与错误处置由同一个 `sw agent` 进程处理。自动审查默认关闭，停滞自动续跑默认关闭，具体处理受 `pipeline` 配置约束。
 
