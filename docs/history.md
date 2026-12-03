@@ -77,4 +77,4 @@ sw progress JOB -n 20
 
 升级前先停止使用同一 SW_HOME 的旧 agent / patrol / queue 和其他旧版 CLI，更新后再启动；旧版写入者不认识新锁和逻辑布局，不能混用。默认不会清理诊断压缩段；任务内进度随受保护的 job prune 一并删除。worker 事件、stderr、gate / review 原始输出和仍持有 stdout 的守护进程日志不在此命令的压缩范围，避免截断活跃证据。它们仍按轮次 / 执行独立保留，持续输出仍会占用磁盘，需要监控空间。
 
-通知索引、正文维护与投递恢复见[通知指南](notifications.md)，独立执行日志及孤儿恢复见[恢复指南](quality-recovery.md)。原始执行流压缩、整体长期负载与面板分页仍在[融合验收账本](integration-plan.md)中继续实施。
+通知索引、正文维护与投递恢复见[通知指南](notifications.md)，独立执行日志及孤儿恢复见[恢复指南](quality-recovery.md)。[工作台](workbench.md)已提供任务 / 事件分页；原始执行流压缩、整体长期负载与真实宿主联调仍在[融合验收账本](integration-plan.md)中继续实施。

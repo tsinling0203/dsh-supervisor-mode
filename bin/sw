@@ -3571,11 +3571,15 @@ def cmd_list(a) -> int:
     return 0
 
 
+def round_log_files(d: Path, name: str) -> list[Path]:
+    return sorted((p for p in d.glob("r*/" + name) if re.fullmatch(r"r[0-9]+", p.parent.name)), key=lambda p: int(p.parent.name[1:]))
+
+
 def cmd_log(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
     meta = load_meta(d)
-    files = sorted(p for p in d.glob("r*/events.jsonl"))
+    files = round_log_files(d, "events.jsonl")
     if not files:
         die(f"no events yet: {a.job}")
     p = files[-1]
@@ -3687,7 +3691,7 @@ def job_alive(pid) -> bool:
 
 def last_round_activity(d: Path) -> tuple[str, str]:
     """返回 (最近阶段, 最近一行摘要)，只读文件尾部，快。"""
-    rounds = sorted(d.glob("r*/events.jsonl"))
+    rounds = round_log_files(d, "events.jsonl")
     if not rounds:
         return "queued", "尚无事件"
     p = rounds[-1]
@@ -3708,6 +3712,7 @@ def last_round_activity(d: Path) -> tuple[str, str]:
             o = json.loads(raw)
         except Exception:
             continue
+        if not isinstance(o, dict): continue
         t = o.get("type")
         if t == "status":
             ph = o.get("phase") or ""
@@ -4498,14 +4503,13 @@ def ensure_dashboard_server(h: Path, port: int = 8765) -> int:
 
 
 def _mirror_tail(job_dir: Path, n: int = 10) -> list[str]:
-    files = sorted(job_dir.glob("r*/mirror.log"))
+    files = round_log_files(job_dir, "mirror.log")
     if not files:
         return []
     try:
-        lines = files[-1].read_text("utf-8", errors="replace").splitlines()
+        return log_tail(files[-1], n)
     except Exception:
         return []
-    return lines[-n:]
 
 
 def _log_line_html(line: str) -> str:
@@ -4813,7 +4817,16 @@ def _owner_match(candidate: str | None, wanted: str | None) -> bool:
 
 
 def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
-                   owner: str | None = None) -> dict:
+                   owner: str | None = None, cursor=None) -> dict:
+    if not 1 <= limit <= 80 or not 0 <= log_lines <= 100: raise ValueError("overview limit must be 1..80; log_lines 0..100")
+    after = None
+    if cursor:
+        if len(cursor) > 2048: raise ValueError("invalid overview cursor")
+        page = json.loads(cursor)
+        fields(page, ("v", "owner", "after"))
+        if page["v"] != 1 or page["owner"] != owner or not isinstance(page["after"], list) or len(page["after"]) != 2 or not all(isinstance(x, str) for x in page["after"]):
+            raise ValueError("overview cursor belongs to a different owner or is invalid")
+        after = tuple(page["after"])
     unread_total, unread_by_owner, unread_by_job = notice_stats(h)
     mine = 0
     if owner:
@@ -4829,8 +4842,11 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
         if m.get("archived") or (owner and not _owner_match(m.get("owner"), owner)):
             continue
         items.append((d, m))
-    items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
-    items = items[:limit]
+    def order(item): return str(item[1].get("created") or ""), item[1]["job"]
+    items.sort(key=order, reverse=True)
+    records = [m for _, m in items]
+    candidates = [item for item in items if after is None or order(item) < after]
+    items = candidates[:limit]
     jobs = []
     for d, m in items:
         phase, last = last_round_activity(d)
@@ -4840,7 +4856,7 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
             end = datetime.fromisoformat(m["settled"]) if m.get("settled") else datetime.now(timezone.utc).astimezone()
             secs = int((end - c).total_seconds())
         except Exception:
-            secs = 0
+            secs = None
         logs = _mirror_tail(d, log_lines)
         jobs.append({
             "job": m["job"], "state": state, "outcome": m.get("outcome"),
@@ -4854,20 +4870,53 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
             "dir": str(d), "logs": logs, "settled": m.get("settled"),
             "unread": unread_by_job.get(m["job"], 0),
             "pinned": bool(m.get("pinned")), "confirmed": bool(m.get("confirmation")),
+            "owner": m.get("owner"), "agent": m.get("agent") or "dsh", "model": m.get("model"),
+            "queue": {key: m["queue"].get(key) for key in ("priority", "admission", "depends_on", "attempts")} if m.get("queue") else None,
+            "completion_uncertain": bool(m.get("quality_uncertain")),
+            "pending": [key for key in ("worker_pending", "verification_pending", "review_pending") if m.get(key)],
+            "review": (m.get("review") or {}).get("verdict"),
         })
     counts = {
-        "running": sum(1 for j in jobs if j["state"] == "running"),
-        "verified": sum(1 for j in jobs if j["state"] == "verified"),
-        "failed": sum(1 for j in jobs if j["outcome"] in ("failed", "error", "timeout", "stalled")
-                      or j["verdict"] == "fail"),
-        "canceled": sum(1 for j in jobs if j["state"] == "canceled"),
-        "total": len(jobs),
+        "running": sum(1 for j in records if j.get("state") == "running"),
+        "queued": sum(1 for j in records if j.get("state") == "queued"),
+        "verified": sum(1 for j in records if j.get("state") == "verified"),
+        "failed": sum(1 for j in records if j.get("outcome") in ("failed", "error", "timeout", "stalled")
+                      or (j.get("verdict") or {}).get("verdict") == "fail"),
+        "canceled": sum(1 for j in records if j.get("state") == "canceled"),
+        "uncertain": sum(1 for j in records if j.get("quality_uncertain")),
+        "total": len(records),
     }
     return {"ok": True, "ts": now(), "home": str(h), "counts": counts,
             "unread": {"total": mine if owner else unread_total,
                        "globalTotal": mine if owner else unread_total,
                        "byOwner": {owner: mine} if owner else unread_by_owner,
-                       "owner": owner}, "jobs": jobs}
+                       "owner": owner}, "jobs": jobs,
+            "page": {"has_more": len(candidates) > limit, "next_cursor": canonical({"v": 1, "owner": owner, "after": order(items[-1])}) if items and len(candidates) > limit else None},
+            "metrics": {"tokens": None, "cost": None, "verified": counts["verified"], "total": counts["total"]}}
+
+
+def job_view(h: Path, identity: str, owner=None, number=None) -> dict:
+    if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", identity): raise ValueError("invalid job ID")
+    d = h / "jobs" / identity
+    if d.is_symlink(): raise ValueError("job directory must not be a symlink")
+    meta = bounded_json(d / "meta.json", 8 * 1024 * 1024)
+    if owner and not _owner_match(meta.get("owner"), owner): raise ValueError("job is not in this owner scope")
+    n = selected_round(meta, number) if meta.get("rounds") or number is not None else None
+    def evidence(name):
+        path = d / f"r{n}" / name
+        return bounded_json(path, 2 * 1024 * 1024) if n and path.exists() else None
+    result = {"job": identity, "owner": meta.get("owner"), "round": n, "rounds": len(meta.get("rounds") or []),
+              "task": brief(meta.get("task"), 64000), "cwd": meta.get("cwd"), "session": meta.get("session_id"),
+              "report": evidence("report.json"), "verification": evidence("verdict.json"), "review": evidence("review.json"),
+              "execution": process_evidence(d, meta, n) if n else None,
+              "pending": {key: meta.get(key) for key in ("worker_pending", "worker_recovery", "verification_pending", "review_pending", "quality_uncertain")} if n is None or n == len(meta.get("rounds") or []) else {},
+              "commands": {"recover": shlex.join(["sw", "recover", identity]), "verify": shlex.join(["sw", "verify", identity]),
+                           "review": shlex.join(["sw", "review", identity, "--bg"]), "result": shlex.join(["sw", "result", "get", identity])}}
+    if meta.get("queue"):
+        records, errors = queue_records(h)
+        state, reason = queue_state(h, meta, records)
+        result["queue"] = {**meta["queue"], "state": state, "reason": reason, "errors": errors}
+    return result
 
 
 def service_health(port: int, timeout=0.5) -> dict | None:
@@ -5059,13 +5108,27 @@ def cmd__serve(a) -> int:
             if path in ("/overview.json", "/overview"):
                 qs = parse_qs(urlparse(self.path).query)
                 owner = (qs.get("owner") or [None])[0]
-                body = json.dumps(build_overview(h, owner=owner), ensure_ascii=False).encode("utf-8")
-                self._send(200, body, "application/json; charset=utf-8")
+                try:
+                    result = build_overview(h, owner=owner, limit=int((qs.get("limit") or ["80"])[0]), cursor=(qs.get("cursor") or [None])[0])
+                    self._send(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                except (OSError, ValueError) as error:
+                    self._send(400, json.dumps({"error": str(error)}).encode(), "application/json")
+                return
+            if path == "/job.json":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    number = int(qs["round"][0]) if "round" in qs else None
+                    result = job_view(h, (qs.get("job") or [""])[0], (qs.get("owner") or [None])[0], number)
+                    self._send(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                except (OSError, ValueError) as error:
+                    self._send(400, json.dumps({"error": str(error)}).encode(), "application/json")
                 return
             if path == "/events.json":
                 qs = parse_qs(urlparse(self.path).query)
                 try:
-                    result = event_page(h, int((qs.get("cursor") or ["0"])[0]),
+                    requested = (qs.get("cursor") or ["0"])[0]
+                    position = history_status(h)["first_cursor"] if requested == "first" else int(requested)
+                    result = event_page(h, position,
                                         int((qs.get("limit") or ["100"])[0]),
                                         (qs.get("job") or [None])[0], (qs.get("owner") or [None])[0])
                     self._send(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")

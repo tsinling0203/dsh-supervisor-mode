@@ -1,229 +1,203 @@
-// Client 半：会话标题栏右侧的 Workers 入口（点击展开卡片浮层）。
-// 数据来自 Host 拉起的 `sw serve` 的 /overview.json。
+// Read-only Workers workbench. All actions are explicit CLI commands.
 window.__ModuleLoader__.load({
   id: '@local/dsh-workers-panel',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useRef } = React
-
-    const ENDPOINT = 'http://127.0.0.1:8766/overview.json'
-
+    const BASE = 'http://127.0.0.1:8766'
     const T = {
-      text: 'var(--dsw-alias-label-primary)',
-      dim: 'var(--dsw-alias-label-secondary)',
-      line: 'var(--dsw-alias-border-l1)',
-      line2: 'var(--dsw-alias-border-l2)',
-      surface: 'var(--dsw-alias-bg-layer-1)',
-      surface2: 'var(--dsw-alias-bg-layer-2)',
-      overlay: 'var(--dsw-alias-bg-overlay)',
-      brand: 'var(--dsw-alias-brand-primary)',
-      ok: 'var(--dsw-alias-state-success-primary)',
-      bad: 'var(--dsw-alias-state-error-primary)',
-      warn: 'var(--dsw-alias-state-warn-primary)',
-      idle: 'var(--dsw-alias-state-idle-primary)',
+      text: 'var(--dsw-alias-label-primary, #e3e8ef)', dim: 'var(--dsw-alias-label-secondary, #a2aec0)',
+      line: 'var(--dsw-alias-border-l1, #303948)', surface: 'var(--dsw-alias-bg-layer-1, #141923)',
+      surface2: 'var(--dsw-alias-bg-layer-2, #1c2330)', overlay: 'var(--dsw-alias-bg-overlay, #111722)',
+      ok: 'var(--dsw-alias-state-success-primary, #8adeb1)', bad: 'var(--dsw-alias-state-error-primary, #ff938c)',
+      warn: 'var(--dsw-alias-state-warn-primary, #e9c574)',
     }
-    const mono = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace'
-
+    const mono = 'ui-monospace, SFMono-Regular, Menlo, monospace'
+    const control = { background: T.surface2, border: '1px solid ' + T.line, color: T.text, borderRadius: 5, padding: '4px 8px', cursor: 'pointer', font: 'inherit' }
+    const pre = { fontFamily: mono, fontSize: 11, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', background: T.surface, padding: 8, maxHeight: 260, overflow: 'auto', borderRadius: 6 }
+    const line = { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }
+    const button = (label, onClick, extra = {}) => h('button', { type: 'button', style: control, onClick, ...extra }, label)
+    const badge = (text, color = T.dim) => h('span', { style: { color, fontFamily: mono, fontSize: 10, border: '1px solid ' + T.line, borderRadius: 4, padding: '1px 5px' } }, text)
+    const clock = s => Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '耗时未知'
+    const verdictColor = value => value === 'pass' ? T.ok : value === 'fail' || value === 'error' ? T.bad : T.warn
     function stateColor(job) {
-      if (job.state === 'running') return job.alive === false ? T.warn : T.ok
-      if (job.state === 'verified') return T.brand
-      if (job.state === 'canceled' || job.outcome === 'canceled') return T.idle
-      if (job.verdict === 'fail') return T.bad
-      if (job.outcome && job.outcome !== 'ok') return T.bad
-      return T.idle
+      if (job.completion_uncertain || job.alive === false && job.state === 'running') return T.warn
+      if (job.verdict === 'fail' || job.review === 'fail' || ['failed', 'error', 'timeout', 'stalled'].includes(job.outcome)) return T.bad
+      return job.state === 'verified' ? T.ok : T.dim
     }
-
-    function badge(text, color) {
-      return h('span', {
-        style: {
-          fontFamily: mono, fontSize: 10, lineHeight: '16px', padding: '0 6px',
-          borderRadius: 4, border: '1px solid ' + (color || T.line2),
-          color: color || T.dim, whiteSpace: 'nowrap',
-        },
-      }, text)
+    function url(path, params) {
+      const target = new URL(BASE + path)
+      for (const [key, value] of Object.entries(params || {})) if (value !== null && value !== undefined) target.searchParams.set(key, value)
+      return target.href
     }
-
-    const clock = (s) => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
-
-    function Row({ job }) {
-      const color = stateColor(job)
-      return h('div', {
-        style: {
-          display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 10px 8px 12px',
-          borderRadius: 8, background: T.surface2, border: '1px solid ' + T.line,
-          borderLeft: '3px solid ' + color,
-        },
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-          h('span', { style: { fontFamily: mono, fontSize: 11, color: T.text, fontWeight: 600 } }, job.job),
-          badge(job.state + (job.alive === false ? ' · 进程已退' : ''), color),
-          job.verdict ? badge('verify ' + job.verdict, job.verdict === 'pass' ? T.ok : T.bad) : null,
-          job.unread ? badge('未读通知 ' + job.unread, T.warn) : null,
-          job.pinned ? badge('已固定', T.dim) : null,
-          job.confirmed ? badge('已确认', T.ok) : null,
-          h('span', { style: { flex: 1 } }),
-          h('span', { style: { fontFamily: mono, fontSize: 10, color: T.dim } },
-            clock(job.secs) + ' · ' + job.mode + ' · ' + String(job.cwd || '').split('/').pop()),
-        ),
-        h('div', {
-          style: {
-            fontSize: 11, color: T.dim, display: '-webkit-box', WebkitLineClamp: 1,
-            WebkitBoxOrient: 'vertical', overflow: 'hidden',
-          },
-        }, job.task || ''),
-        h('div', { style: { fontFamily: mono, fontSize: 10, color: T.dim } },
-          h('span', { style: { color: T.text, opacity: 0.75 } }, job.phase || '') + ' · ' + (job.last || '—')),
-        job.logs && job.logs.length
-          ? h('pre', {
-            style: {
-              margin: '2px 0 0', padding: '6px 8px', borderRadius: 6, background: T.surface,
-              border: '1px solid ' + T.line, fontFamily: mono, fontSize: 10, lineHeight: 1.55,
-              color: T.dim, maxHeight: 96, overflow: 'auto', whiteSpace: 'pre-wrap',
-            },
-          }, job.logs.slice(-6).join('\n'))
-          : null,
-      )
+    async function request(path, params, signal) {
+      const response = await fetch(url(path, params), { cache: 'no-store', signal })
+      const data = await response.json()
+      if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`)
+      if (path === '/overview.json' && (!data.ok || !data.counts || !Array.isArray(data.jobs) || !data.page || !data.unread)) throw new Error('服务响应版本不匹配，请更新并重启 sw serve')
+      if (path === '/job.json' && (!data.commands || typeof data.commands !== 'object')) throw new Error('任务证据响应格式错误')
+      if (path === '/events.json' && (!Array.isArray(data.events) || !Number.isInteger(data.cursor))) throw new Error('事件响应格式错误')
+      return data
     }
-
-    function WorkersEntry(props) {
-      const sid = (props && (props.sessionId || (props.session && props.session.id))) || null
-      const [probeSent] = useState(() => {
-        try {
-          const keys = Object.keys(props || {})
-          fetch(ENDPOINT + '?probe=' + encodeURIComponent(keys.join(',')) , { cache: 'no-store' }).catch(() => {})
-        } catch { /* ignore */ }
-        return true
-      })
-      const [data, setData] = useState(null)
-      const [err, setErr] = useState(null)
-      const [open, setOpen] = useState(false)
-      const [anchor, setAnchor] = useState(null)
-      const btnRef = useRef(null)
-
+    // One outstanding request; cleanup aborts both fetch and timeout. Polling
+    // never lets a slow previous response overwrite newer scope/page state.
+    function useResource(path, params, interval = 0) {
+      const [state, setState] = useState({ data: null, error: null, loading: true })
+      const [revision, setRevision] = useState(0)
+      const key = JSON.stringify(params)
       useEffect(() => {
-        let alive = true
-        const url = ENDPOINT + (sid ? '?owner=' + encodeURIComponent(sid) : '')
-        const tick = () => {
-          fetch(url, { cache: 'no-store' })
-            .then((r) => r.json())
-            .then((json) => { if (alive) { setData(json); setErr(null) } })
-            .catch((e) => { if (alive) setErr(e && e.message ? e.message : String(e)) })
+        let alive = true, timer, controller, deadline
+        setState({ data: null, error: null, loading: true })
+        async function tick() {
+          controller = new AbortController()
+          deadline = setTimeout(() => controller.abort(), 10000)
+          try {
+            const data = await request(path, JSON.parse(key), controller.signal)
+            if (alive) setState({ data, error: null, loading: false })
+          } catch (error) {
+            if (alive) setState(old => ({ ...old, error: error.name === 'AbortError' ? '请求超时' : String(error.message || error), loading: false }))
+          } finally {
+            clearTimeout(deadline)
+            if (alive && interval) timer = setTimeout(tick, interval)
+          }
         }
         tick()
-        const t = setInterval(tick, open ? 2000 : 5000)
-        return () => { alive = false; clearInterval(t) }
-      }, [open, sid])
-
+        return () => { alive = false; clearTimeout(timer); clearTimeout(deadline); if (controller) controller.abort() }
+      }, [path, key, interval, revision])
+      return { ...state, refresh: () => setRevision(n => n + 1) }
+    }
+    function ResourceError({ error }) {
+      return error ? h('p', { role: 'alert', style: { color: T.bad, overflowWrap: 'anywhere' } }, '读取失败：', error, '。检查 sw serve；此处显示的旧数据可能已过期。') : null
+    }
+    function Evidence({ job, owner }) {
+      const [tab, setTab] = useState('result')
+      const [round, setRound] = useState('')
+      const [cursor, setCursor] = useState('first')
+      const [previous, setPrevious] = useState([])
+      return h('section', { 'aria-label': job.job + ' 详情', style: { borderTop: '1px solid ' + T.line, paddingTop: 8 } },
+        h('div', { style: line }, button('结果与验收', () => setTab('result'), { 'aria-pressed': tab === 'result' }), button('生命周期事件', () => setTab('events'), { 'aria-pressed': tab === 'events' })),
+        tab === 'result' ? h('div', null,
+          h('label', null, '轮次（空为当前） ', h('input', { type: 'number', min: 1, max: job.rounds || undefined, value: round, style: { ...control, width: 90, marginTop: 8 }, onChange: e => setRound(e.target.value), 'aria-label': '查看轮次' })),
+          h(Result, { key: round, job: job.job, owner, round }))
+          : h(Events, { key: String(cursor), job: job.job, owner, cursor, previous,
+            next: next => { setPrevious(old => [...old, cursor]); setCursor(next) },
+            back: () => { setCursor(previous[previous.length - 1]); setPrevious(old => old.slice(0, -1)) } }))
+    }
+    function Result({ job, owner, round }) {
+      const resource = useResource('/job.json', { job, owner, round: round || null })
+      const data = resource.data
+      const execution = data && data.execution
+      return h('div', null,
+        h(ResourceError, { error: resource.error }),
+        resource.loading ? h('p', { role: 'status' }, '正在读取执行证据…') : null,
+        data ? h('div', null,
+          h('p', { style: line }, badge('轮次 ' + (data.round || '未启动')),
+            badge('实际退出 ' + (execution && Number.isInteger(execution.exit) ? execution.exit : 'unknown'), execution && execution.exit === 0 ? T.ok : T.warn),
+            badge('证据 ' + (execution && execution.source || 'missing'))),
+          data.queue ? h('p', null, '任务池：', data.queue.state, ' · ', data.queue.reason || '无阻断原因') : null,
+          h('p', { style: { color: T.dim, overflowWrap: 'anywhere' } }, '目录：', data.cwd || 'unknown', ' · 会话：', data.session || 'unknown'),
+          h('pre', { style: pre }, JSON.stringify({ verification: data.verification, review: data.review, report: data.report, pending: data.pending }, null, 2)),
+          h('p', { style: { color: T.dim } }, '按需在终端执行；复验或恢复不会由面板自动发起：'),
+          h('pre', { style: pre }, Object.values(data.commands).join('\n')),
+          button('重新读取证据', resource.refresh)) : null)
+    }
+    function Events({ job, owner, cursor, previous, next, back }) {
+      const resource = useResource('/events.json', { job, owner, cursor, limit: 50 })
+      const data = resource.data
+      return h('div', null, h(ResourceError, { error: resource.error }),
+        resource.loading ? h('p', { role: 'status' }, '正在读取可用历史…') : null,
+        data ? h('div', null,
+          h('pre', { style: pre }, data.events.length ? data.events.map(event => JSON.stringify(event)).join('\n') : '本次扫描范围内没有此任务的事件'),
+          h('p', { style: { color: T.dim } }, `扫描至 ${data.cursor} / ${data.end_cursor} 字节；可用起点 ${data.first_cursor}`),
+          h('div', { style: line }, button('上一页事件', back, { disabled: !previous.length }), button('下一页事件', () => next(data.cursor), { disabled: !data.has_more }))) : null)
+    }
+    function Row({ job, owner }) {
+      const [expanded, setExpanded] = useState(false)
+      const color = stateColor(job)
+      return h('article', { 'data-job': job.job, style: { padding: 10, marginBottom: 8, borderRadius: 8, border: '1px solid ' + T.line, borderLeft: '3px solid ' + color, background: T.surface2, overflowWrap: 'anywhere' } },
+        h('div', { style: line }, h('strong', { style: { fontFamily: mono } }, job.job), badge(job.state, color),
+          job.state === 'running' && job.alive === false ? badge('进程已退出 · 待核实', T.warn) : null,
+          job.completion_uncertain ? badge('完成状态 unknown', T.warn) : null,
+          job.verdict ? badge('verify ' + job.verdict, verdictColor(job.verdict)) : null,
+          job.review ? badge('review ' + job.review, verdictColor(job.review)) : null,
+          job.unread ? badge('未读 ' + job.unread, T.warn) : null,
+          job.pinned ? badge('已固定') : null, job.confirmed ? badge('已确认', T.ok) : null),
+        h('p', { style: { margin: '6px 0' } }, job.task || '未提供任务描述'),
+        h('p', { style: { color: T.dim, fontFamily: mono, fontSize: 10, margin: '6px 0' } }, clock(job.secs), ' · ', job.agent || 'unknown', ' · ', job.mode || 'dispatch', ' · ', String(job.cwd || '目录未知').split('/').pop(), ' · ', job.owner || '归属未知'),
+        h('div', { style: { fontFamily: mono, fontSize: 11 } }, h('span', { style: { color: T.dim } }, job.phase || '阶段未知'), ' · ', job.last || '—'),
+        job.queue ? h('p', { style: { color: T.dim } }, job.queue.priority, ' · admission ', job.queue.admission || '未准入', ' · 依赖 ', (job.queue.depends_on || []).join(', ') || '无') : null,
+        job.pending && job.pending.length ? h('p', { style: { color: T.dim } }, '执行 / 收尾中：', job.pending.map(key => ({ worker_pending: 'worker', verification_pending: '验收', review_pending: '审查' })[key] || key).join('、')) : null,
+        job.logs && job.logs.length ? h('pre', { style: { ...pre, maxHeight: 96 } }, job.logs.slice(-6).join('\n')) : null,
+        button(expanded ? '收起详情' : '查看证据与事件', () => setExpanded(old => !old), { 'aria-expanded': expanded }),
+        expanded ? h(Evidence, { job, owner }) : null)
+    }
+    function Workbench({ owner, open, onToggle, btnRef, anchor, scopeControl }) {
+      const [cursor, setCursor] = useState(null)
+      const [previous, setPrevious] = useState([])
+      const resource = useResource('/overview.json', { owner, cursor, limit: 20 }, open ? 3000 : 8000)
+      const data = resource.data
+      const counts = data && data.counts
+      const toolbar = h('button', { ref: btnRef, type: 'button', onClick: onToggle, title: 'Workers', 'aria-expanded': open, 'aria-controls': 'sw-workbench', style: { ...control, height: 28 } },
+        'Workers ', counts ? `${counts.running}/${counts.total}` : '…',
+        counts && counts.failed ? badge('失败 ' + counts.failed, T.bad) : null,
+        data && data.unread.total ? badge('未读 ' + data.unread.total, T.warn) : null,
+        resource.error ? ' · 连接异常' : '')
+      if (!open) return toolbar
+      return h('span', { style: { display: 'inline-flex' } }, toolbar,
+        h('section', { id: 'sw-workbench', 'data-sw-popover': 'workers', 'aria-label': 'Workers 工作台', style: {
+          position: 'fixed', top: anchor ? anchor.top : 64, right: anchor ? anchor.right : 12,
+          width: 'min(560px, calc(100vw - 24px))', maxHeight: `min(75vh, calc(100vh - ${(anchor ? anchor.top : 64) + 12}px))`, overflow: 'auto', boxSizing: 'border-box',
+          zIndex: 60, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, color: T.text, background: T.overlay, border: '1px solid ' + T.line, borderRadius: 12, boxShadow: '0 16px 40px #0005', fontSize: 12,
+        } },
+        h('header', { style: line }, h('strong', null, 'Workers'), scopeControl, button('关闭', onToggle)),
+        h('p', { style: { margin: 0, color: T.dim } }, owner ? '当前会话：' + owner : '全部会话 · 本机只读视图'),
+        h(ResourceError, { error: resource.error }),
+        resource.loading ? h('p', { role: 'status' }, '正在连接任务记录…') : null,
+        data ? h('div', null,
+          h('div', { style: line }, badge('全部 ' + counts.total), badge('运行 ' + counts.running), badge('排队 ' + counts.queued), badge('验收通过 ' + counts.verified, T.ok), badge('失败 ' + counts.failed, counts.failed ? T.bad : T.dim), counts.uncertain ? badge('unknown ' + counts.uncertain, T.warn) : null),
+          h('p', { style: { color: T.dim } }, '未读通知 ', data.unread.total, ' · Token unknown · 费用 unknown'),
+          h('p', { style: { color: T.dim } }, '记录时间 ', String(data.ts || 'unknown'), ' · 本页 ', data.jobs.length, ' 项'),
+          data.jobs.length ? data.jobs.map(job => h(Row, { key: job.job, job, owner })) : h('p', null, '此范围内还没有 worker。'),
+          h('nav', { 'aria-label': '任务分页', style: { ...line, marginTop: 10 } },
+            button('最新任务', () => { setCursor(null); setPrevious([]); resource.refresh() }),
+            button('上一页任务', () => { setCursor(previous[previous.length - 1]); setPrevious(old => old.slice(0, -1)) }, { disabled: !previous.length }),
+            button('下一页任务', () => { setPrevious(old => [...old, cursor]); setCursor(data.page.next_cursor) }, { disabled: !data.page.has_more }))) : null))
+    }
+    function WorkersEntry(props) {
+      const sid = props && (props.sessionId || props.session && (props.session.id || props.session.sessionId)) || null
+      const [open, setOpen] = useState(false)
+      const [global, setGlobal] = useState(false)
+      const [anchor, setAnchor] = useState(null)
+      const btnRef = useRef(null)
+      const owner = global ? null : sid
+      const toggle = () => {
+        if (btnRef.current) {
+          const r = btnRef.current.getBoundingClientRect()
+          setAnchor({ top: Math.min(r.bottom + 8, Math.max(12, window.innerHeight - 180)),
+            right: Math.min(Math.max(12, window.innerWidth - r.right), Math.max(12, window.innerWidth - Math.min(560, window.innerWidth - 24) - 12)) })
+        }
+        setOpen(old => !old)
+      }
       useEffect(() => {
         if (!open) return undefined
-        const close = (e) => {
-          const box = btnRef.current
-          if (box && box.contains(e.target)) return
+        const close = e => {
+          if (btnRef.current && btnRef.current.contains(e.target)) return
           if (e.target && e.target.closest && e.target.closest('[data-sw-popover]')) return
           setOpen(false)
         }
-        const esc = (e) => { if (e.key === 'Escape') setOpen(false) }
-        document.addEventListener('mousedown', close)
-        document.addEventListener('keydown', esc)
-        return () => {
-          document.removeEventListener('mousedown', close)
-          document.removeEventListener('keydown', esc)
-        }
+        const esc = e => { if (e.key === 'Escape') setOpen(false) }
+        document.addEventListener('mousedown', close); document.addEventListener('keydown', esc)
+        return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc) }
       }, [open])
-
-      const counts = (data && data.counts) || { running: 0, verified: 0, failed: 0, total: 0 }
-      const unread = (data && data.unread && data.unread.total) || 0
-      const jobs = (data && data.jobs) || []
-      const dot = counts.failed ? T.bad : counts.running ? T.ok : T.idle
-
-      const toggle = () => {
-        const box = btnRef.current
-        if (box) {
-          const r = box.getBoundingClientRect()
-          setAnchor({ top: r.bottom + 8, right: Math.max(12, window.innerWidth - r.right) })
-        }
-        setOpen((v) => !v)
-      }
-
-      const button = h('button', {
-        ref: btnRef,
-        type: 'button',
-        onClick: toggle,
-        title: 'Workers',
-        style: {
-          display: 'inline-flex', alignItems: 'center', gap: 6, height: 26, padding: '0 9px',
-          borderRadius: 7, background: open ? T.surface2 : 'transparent',
-          border: '1px solid ' + (open ? T.line2 : 'transparent'), color: T.dim,
-          font: 'inherit', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap',
-        },
-      },
-        h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: dot, flex: 'none' } }),
-        h('span', { style: { color: counts.running ? T.text : T.dim, fontWeight: 500 } }, 'Workers'),
-        h('span', { style: { fontFamily: mono, fontSize: 10, color: T.dim } },
-          counts.running + '/' + counts.total),
-        counts.failed ? badge(String(counts.failed), T.bad) : null,
-        unread ? badge(unread + ' 未读', T.warn) : null,
-      )
-
-      if (!open) return button
-
-      const popover = h('div', {
-        'data-sw-popover': 'workers',
-        style: {
-          position: 'fixed',
-          top: (anchor && anchor.top) || 64,
-          right: (anchor && anchor.right) || 16,
-          width: 460,
-          maxHeight: '70vh',
-          overflow: 'auto',
-          zIndex: 60,
-          padding: 10,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 6,
-          borderRadius: 12,
-          background: T.overlay,
-          border: '1px solid ' + T.line2,
-          boxShadow: '0 16px 40px rgba(0,0,0,.28)',
-        },
-      },
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: 6, padding: '2px 2px 6px',
-            borderBottom: '1px solid ' + T.line,
-          },
-        },
-          h('span', { style: { fontSize: 11, fontWeight: 600, color: T.text } }, 'Workers'),
-          badge('running ' + counts.running, counts.running ? T.ok : T.idle),
-          counts.failed ? badge('failed ' + counts.failed, T.bad) : null,
-          badge('verified ' + counts.verified, T.brand),
-          unread ? badge('未读通知 ' + unread, T.warn) : null,
-          h('span', { style: { flex: 1 } }),
-          h('span', { style: { fontFamily: mono, fontSize: 10, color: T.dim } },
-            err ? '服务未启动：sw serve' : (data ? data.ts.slice(11, 19) : '…')),
-        ),
-        err
-          ? h('div', { style: { fontFamily: mono, fontSize: 11, color: T.bad } },
-            'overview 服务未启动：在终端跑 `sw serve`')
-          : null,
-        jobs.length
-          ? jobs.slice(0, 30).map((j) => h(Row, { key: j.job, job: j }))
-          : h('div', { style: { fontSize: 11, color: T.dim, padding: '10px 4px' } },
-            '还没有 worker。派一个：sw run "<任务>" --cwd <项目> --verify "<gate>"'),
-      )
-
-      return h('span', { style: { display: 'inline-flex' } }, button, popover)
+      return h(Workbench, { key: owner || '__all__', owner, open, onToggle: toggle, btnRef, anchor,
+        scopeControl: sid ? button(global ? '切回当前会话' : '查看全部会话', () => setGlobal(old => !old)) : badge('未收到会话 ID；全局视图', T.warn) })
     }
-
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-          name: 'conversation.session.header.utilities',
-          id: 'workers-panel',
-          order: 30,
-          label: 'Workers',
+          name: 'conversation.session.header.utilities', id: 'workers-panel', order: 30, label: 'Workers',
         }, WorkersEntry))
       },
     }

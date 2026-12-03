@@ -22,6 +22,8 @@ See the [architecture guide](docs/architecture.en.md) for component responsibili
 
 ## Workers panel
 
+The conversation-header Workers panel supports session/global scope, task pages, per-round execution and verification evidence, and lifecycle event pages. Missing exits and costs stay unknown. The panel is read-only; commands require explicit execution. See the [workbench guide](docs/workbench.en.md).
+
 ![Task dashboard showing job states, verification results, execution rounds, and recent logs](docs/shots/workers-dashboard.png)
 
 *HTML task dashboard with demo data. Inside DSH, the Workers button in the conversation header opens the task panel.*

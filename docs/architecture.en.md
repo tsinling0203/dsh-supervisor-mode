@@ -111,6 +111,8 @@ After compression, registry is the active tail; the agent and event API use stab
 
 Diagnostic/progress logs combine an active tail, `.parts/` gzip segments and an `.index.json` logical layout. A per-log lock and verified write-ahead commit precede clearing archived raw bytes. `logs read` preserves cursors across compression; status/progress read bounded tails. Raw worker/gate execution streams remain independently retained and outside this rotation policy.
 
+The Workers workbench uses read-only overview/job/events HTTP endpoints for session scope, task pages, per-round execution/verification evidence and lifecycle events. Whole-scope counts do not depend on page size. Reading details neither consumes agent events nor launches work. Only current-page logs are read; metadata is still scanned. See the [workbench guide](workbench.en.md).
+
 ## 5. Engines
 
 | provider | engine | model | effort | use |

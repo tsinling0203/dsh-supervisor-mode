@@ -22,6 +22,8 @@
 
 ## Workers 面板
 
+对话标题栏的 Workers 支持会话 / 全局切换、任务翻页、按轮次查看执行与验收证据，以及生命周期事件分页。缺失退出码与费用保持 unknown；面板只读，操作命令由你明确执行。见[工作台指南](docs/workbench.md)。
+
 ![任务看板，展示任务状态、验收结果、执行轮次和最近日志](docs/shots/workers-dashboard.png)
 
 *HTML 任务看板，使用演示数据。DSH 内也可通过对话标题栏的 Workers 按钮查看任务面板。*

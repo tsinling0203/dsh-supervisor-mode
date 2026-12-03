@@ -220,6 +220,7 @@ Inspect status/wait/events before making another side-effect request. Dispatch r
 Notice IDs depend on job, owner, round and conclusion. Duplicate cleanup/notify calls deduplicate; a new conclusion can produce a new notice.
 Writers and acknowledgements use the transactional index. Legacy read flags/IDs are preserved; missing IDs receive stable legacy IDs. --ack affects only the returned page. See the [notification guide](notifications.en.md).
 `/events.json?job=...&owner=...&cursor=0&limit=100` provides the same read-only query without advancing the agent cursor.
+The workbench uses `/overview.json?owner=ID&limit=20&cursor=...` for stable-order pages and whole-scope counts, and `/job.json?job=JOB&owner=ID&round=1` for historical execution/verification details. Event `cursor=first` explicitly selects earliest retained history. See the [workbench guide](workbench.en.md).
 Logical byte cursors survive history compact. Explicitly deleted ranges expire; truncation/checkpoint failures never reset consumption automatically. Exact owner filtering is not HTTP authentication.
 Prune protects active, verifying, watched, pinned and unread records. See the [capability comparison](reference-integration.en.md) for adopted and deferred functionality.
 

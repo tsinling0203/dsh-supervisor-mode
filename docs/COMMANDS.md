@@ -242,6 +242,7 @@ prune 删除合格的 Git 隔离任务时会注销对应 worktree；有价值的
 通知按 job、owner、轮次和结论生成稳定 ID，重复收尾与补发不会生成相同通知；明确的新验收结论可产生新通知。
 通知使用事务索引，旧 read 标志与 ID 迁移保留；缺少 ID 的旧记录生成稳定 legacy ID。分页和维护见[通知指南](notifications.md)。
 `/events.json?job=...&owner=...&cursor=0&limit=100` 提供同样的只读查询，不改变 agent 游标。
+工作台支持 `/overview.json?owner=ID&limit=20&cursor=...` 的稳定排序翻页、整个筛选范围的计数，以及 `/job.json?job=JOB&owner=ID&round=1` 的历史执行 / 验收详情。`events.json` 的 `cursor=first` 显式选择最早可用范围。见[工作台指南](workbench.md)。
 逻辑字节游标跨 `history compact` 压缩保持稳定；显式清理后的旧范围会报 expired，截断 / 校验错误不自动重放。owner 精确筛选不构成本地 HTTP 认证。
 
 ---
