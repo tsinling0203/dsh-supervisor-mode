@@ -102,7 +102,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei
 <text x="16" y="705" class="label" style="fill:#237b68" text-anchor="middle" transform="rotate(-90 16 705)">读取通知 → 判断差异 → 验收 / 续跑 / 取消</text>
 <rect id="panel" x="64" y="1208" width="1152" height="80" rx="12" fill="#f7f9fc" stroke="#d5deea" stroke-width="1.5"/>
 <text x="88" y="1239" class="heading">定时观测 · Workers 面板经 DSH Connection → Host → sw serve</text>
-<text x="88" y="1267" class="body">认证连接读取当前 Host；面板展开每 3 秒刷新、收起每 8 秒刷新；默认触发守护进程保活</text>
+<text x="88" y="1267" class="body">认证查询与显式操作；操作经 Host → sw _panel 后台执行；面板刷新 3 秒 / 8 秒</text>
 <text x="1268" y="1035" class="small" text-anchor="middle" transform="rotate(-90 1268 1035)">读取任务记录 → 更新面板</text>
 <text x="64" y="1324" class="small">事件与错误处置同属 sw agent；主会话读取通知；后台 sw run 完成时由 DSH job 通知主会话。</text>
 </svg>

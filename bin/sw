@@ -2101,6 +2101,7 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
     with file_lock(d / "verify.lock"):
         with file_lock(d / "job.lock"):
             current = load_meta(d)
+            panel_guard(current)
             if len(current.get("rounds") or []) != len(meta.get("rounds") or []):
                 raise ValueError("worker round changed before verification")
             if current.get("state") in ("queued", "running", "canceled"):
@@ -2260,6 +2261,7 @@ def cmd_verify(a) -> int:
     if queued:
         with file_lock(queue_dir(h) / "queue.lock"), file_lock(d / "job.lock"):
             meta = load_meta(d)
+            panel_guard(meta)
             if meta.get("verification_pid") or meta.get("review_pending") or queue_action_alive(d, meta):
                 die("previous completion action is active or uncertain; inspect it before verification")
             queue_check_capacity(h, a.job)
@@ -3127,6 +3129,7 @@ def cmd_continue(a) -> int:
         return queue_retry(h, a.job, a.message, getattr(a, "ack_uncertain", False), a.session_id)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
+        panel_guard(meta)
         if meta.get("retired"):
             die("job is retired; use sw admin <job> unretire first")
         expected_round = getattr(a, "pipeline_round", None)
@@ -3863,6 +3866,7 @@ def cmd_cancel(a) -> int:
     d = job_dir(h, a.job)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
+        panel_guard(meta)
         worker_active = meta.get("state") in ("queued", "running") or bool(meta.get("worker_pending")) or worker_process_busy(d, meta)
         if meta.get("queue") and meta.get("state") == "queued" and meta["queue"].get("admission") == "admitted" and meta.get("rounds") and not any(
                 job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
@@ -4924,6 +4928,137 @@ def build_overview(h: Path, limit: int = 80, log_lines: int = 12,
             "metrics": {"tokens": None, "cost": None, "verified": counts["verified"], "total": counts["total"]}}
 
 
+_PANEL_GUARD = None
+
+
+def panel_token(meta: dict) -> str:
+    keys = ("job", "created", "session_id", "owner", "state", "task", "verify_cmd", "expect", "retired", "quality_uncertain")
+    value = {key: meta.get(key) for key in keys}
+    value["round"] = len(meta.get("rounds") or [])
+    for key in ("worker_pending", "verification_pending", "review_pending", "verdict", "review"):
+        record = meta.get(key) or {}
+        value[key] = [record.get("id"), record.get("operation"), record.get("verdict")]
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def panel_guard(meta: dict) -> None:
+    global _PANEL_GUARD
+    if _PANEL_GUARD is not None:
+        payload = _PANEL_GUARD
+        if meta.get("owner") != payload["owner"] or panel_token(meta) != payload["token"]:
+            raise ValueError("任务状态或轮次已改变，请刷新后重新操作")
+        _PANEL_GUARD = None
+
+
+def panel_controls(h: Path, d: Path, meta: dict) -> dict:
+    owner = meta.get("owner")
+    ids = []
+    if owner:
+        with notice_store(h) as db:
+            ids = [row[0] for row in db.execute("SELECT id FROM notices WHERE owner=? AND job=? AND read=0 ORDER BY seq LIMIT 100", (owner, meta["job"]))]
+    pending = any(meta.get(key) for key in ("worker_pending", "verification_pending", "review_pending", "verification_pid", "quality_uncertain"))
+    idle = meta.get("state") in ("settled", "verified") and not pending and not meta.get("retired")
+    available = {"cancel": meta.get("state") in ("queued", "running"),
+                 "continue": idle or meta.get("state") == "canceled" and not pending,
+                 "verify": idle and bool(meta.get("verify_cmd")), "review": idle,
+                 "ack": bool(ids)}
+    operation = load_json(d / "panel.json")
+    if operation and operation.get("state") in ("accepted", "running") and identity_state(operation.get("pid"), operation.get("process_started")) != "active":
+        operation = {**operation, "state": "uncertain", "error": "操作进程已退出但未保存结论，请检查任务证据；不会自动重试"}
+    return {"token": panel_token(meta), "owner": owner, "available": available if owner else {}, "notice_ids": ids,
+            "operation": {key: operation.get(key) for key in ("id", "action", "state", "exit", "error", "result")} if operation else None}
+
+
+def panel_save(h: Path, path: Path, record: dict) -> None:
+    write_atomic(path, canonical(record))
+    d = job_dir(h, record["payload"]["job"])
+    with file_lock(d / "panel.lock"):
+        previous = load_json(d / "panel.json") or {}
+        if previous.get("id") in (None, record["id"]):
+            write_atomic(d / "panel.json", canonical(record))
+
+
+def cmd_panel(a) -> int:
+    global _PANEL_GUARD
+    h = home(a); directory = h / "panel"; directory.mkdir(exist_ok=True)
+    if a.execute:
+        if not re.fullmatch(r"[a-f0-9]{64}", a.execute): raise ValueError("invalid operation key")
+        path = directory / (a.execute + ".json")
+        with file_lock(path.with_suffix(".lock")):
+            record = bounded_json(path, 32768)
+            if record["state"] != "accepted" or record.get("pid") != os.getpid(): raise ValueError("operation already claimed or launch unconfirmed")
+            record.update(state="running", process_started=process_started(os.getpid()))
+            panel_save(h, path, record)
+        payload = record["payload"]; d = job_dir(h, payload["job"])
+        output = io.StringIO()
+        try:
+            _PANEL_GUARD = payload
+            if payload["action"] == "ack":
+                with file_lock(d / "job.lock"):
+                    meta = load_meta(d); panel_guard(meta)
+                    ids = payload["notice_ids"]
+                    with notice_store(h) as db:
+                        for identity in ids:
+                            row = db.execute("SELECT job FROM notices WHERE id=? AND owner=?", (identity, payload["owner"])).fetchone()
+                            if not row or row[0] != payload["job"]: raise ValueError("notice is outside this job scope")
+                        db.executemany("UPDATE notices SET read=1,read_at=COALESCE(read_at,?) WHERE owner=? AND id=?", [(now(), payload["owner"], identity) for identity in ids])
+                code, result = 0, {"acknowledged": len(ids)}
+            else:
+                argv = {"cancel": ["cancel", payload["job"]], "continue": ["continue", payload["job"], payload.get("message", "")],
+                        "verify": ["verify", payload["job"]], "review": ["review", payload["job"]]}[payload["action"]]
+                from contextlib import redirect_stdout, redirect_stderr
+                with redirect_stdout(output), redirect_stderr(output): code = main(["--home", str(h)] + argv)
+                result = json.loads(output.getvalue())
+            record.update(state="complete", exit=code, result=result)
+        except (Exception, SystemExit) as error:
+            record.update(state="error", error=(output.getvalue() + str(error))[-4000:])
+        finally:
+            _PANEL_GUARD = None
+        record["ended"] = now(); panel_save(h, path, record)
+        return 0
+    raw = sys.stdin.buffer.read(8193)
+    if len(raw) > 8192: raise ValueError("panel request exceeds 8192 bytes")
+    payload = json.loads(raw)
+    fields(payload, ("id", "action", "job", "owner", "token"), ("message", "notice_ids"))
+    for key, pattern in (("id", r"[A-Za-z0-9_-]{1,128}"), ("job", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"), ("token", r"[a-f0-9]{64}")):
+        if not isinstance(payload[key], str) or not re.fullmatch(pattern, payload[key]): raise ValueError("invalid panel " + key)
+    short_text(payload["owner"], 512)
+    if payload["action"] not in ("cancel", "continue", "verify", "review", "ack"): raise ValueError("unsupported panel action")
+    if payload["action"] == "continue": short_text(payload.get("message"), 4000)
+    elif "message" in payload: raise ValueError("message is only accepted for continuation")
+    if payload["action"] == "ack":
+        ids = bounded_list(payload.get("notice_ids"), 100)
+        if not ids: raise ValueError("select notices to acknowledge")
+        for identity in ids: short_text(identity, 256)
+    elif "notice_ids" in payload: raise ValueError("notice_ids are only accepted for acknowledgement")
+    key = hashlib.sha256(payload["id"].encode()).hexdigest(); path = directory / (key + ".json")
+    with file_lock(path.with_suffix(".lock")):
+        if path.exists():
+            record = bounded_json(path, 32768)
+            if record["payload"] != payload: raise ValueError("operation ID conflict")
+        else:
+            d = job_dir(h, payload["job"])
+            with file_lock(d / "job.lock"):
+                meta = load_meta(d)
+                _PANEL_GUARD = payload
+                try: panel_guard(meta)
+                finally: _PANEL_GUARD = None
+                if not panel_controls(h, d, meta)["available"].get(payload["action"]): raise ValueError("此任务当前不可执行该操作，请刷新或检查 CLI 证据")
+                record = {"id": payload["id"], "action": payload["action"], "state": "accepted", "created": now(), "payload": payload}
+                write_atomic(path, canonical(record))
+                with file_lock(d / "panel.lock"): write_atomic(d / "panel.json", canonical(record))
+            try:
+                pid = _spawn_bg(h, ["_panel", "--execute", key], directory / (key + ".log"))
+                record.update(pid=pid, process_started=process_started(pid))
+                panel_save(h, path, record)
+            except BaseException:
+                record.update(state="uncertain", error="启动结果不确定；检查记录，不自动重试")
+                panel_save(h, path, record)
+                raise
+    print(canonical({key: record.get(key) for key in ("id", "action", "state", "exit", "error", "result")}))
+    return 0
+
+
 def job_view(h: Path, identity: str, owner=None, number=None) -> dict:
     if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", identity): raise ValueError("invalid job ID")
     d = h / "jobs" / identity
@@ -4941,6 +5076,7 @@ def job_view(h: Path, identity: str, owner=None, number=None) -> dict:
               "pending": {key: meta.get(key) for key in ("worker_pending", "worker_recovery", "verification_pending", "review_pending", "quality_uncertain")} if n is None or n == len(meta.get("rounds") or []) else {},
               "commands": {"recover": shlex.join(["sw", "recover", identity]), "verify": shlex.join(["sw", "verify", identity]),
                            "review": shlex.join(["sw", "review", identity, "--bg"]), "result": shlex.join(["sw", "result", "get", identity])}}
+    result["controls"] = panel_controls(h, d, meta) if number is None or n == len(meta.get("rounds") or []) else None
     if meta.get("queue"):
         records, errors = queue_records(h)
         state, reason = queue_state(h, meta, records)
@@ -5420,6 +5556,7 @@ def cmd_review(a) -> int:
     log_dir = attempt_dir(d, m, "review")
     with (file_lock(queue_dir(h) / "queue.lock") if m.get("queue") else nullcontext()), file_lock(d / "job.lock"):
         current = load_meta(d)
+        panel_guard(current)
         if len(current.get("rounds") or []) != reviewed_round or current.get("state") in ("queued", "running") or current.get("verification_pid"):
             die("worker changed before review admission", 1)
         pending = current.get("review_pending")
@@ -6326,6 +6463,7 @@ def queue_retry(h: Path, job: str, message=None, ack_uncertain=False, session_id
     with file_lock(q / "queue.lock"), file_lock(job_dir(h, job) / "job.lock"):
         d = job_dir(h, job)
         meta = load_meta(d)
+        panel_guard(meta)
         if not meta.get("queue"):
             die("job is not queue-managed")
         if meta.get("retired"):
@@ -7306,6 +7444,9 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--timeout", type=int, default=0)
     sp.add_argument("--quiet", action="store_true", help="不把 worker 的实时动静打到 stdout")
     work_options(sp)
+
+    sp = add("_panel", cmd_panel, "(内部) 认证面板操作与后台执行")
+    sp.add_argument("--execute", default=None)
 
     sp = add("_exec", cmd_exec, "(内部) 先记录身份再执行命令")
     sp.add_argument("--logs", required=True)

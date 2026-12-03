@@ -87,3 +87,5 @@ sw patrol stop --instance <实例ID>
 随后按“改配置 → 重启 → 验证”移除私有 profile 的插件 bundle，确认启动图不含该客户端、没有 overview 服务，而 worker、资产与记录保留；重新启用并冷启动，真实面板显示同一 owner / job / 原生退出 / gate / 事件。轮次仍为 1、未读完成通知仍为 1；查询没有改变 job 元数据，也没有创建或移动 agent 游标。未热应用 preset，未重启用户正在使用的 DSH。临时 Host / 浏览器已停止，报告保存在 `/tmp/sw-dsh-host-report.json`。
 
 这覆盖 macOS 上的实际 Web 宿主。桌面 IPC、跨机器和其他操作系统仍需对应环境验证；只读桥接不声称支持 ACP、权限对话或运行中 steering。
+
+面板操作使用另一条 owner-only Exact Fetch 路由 `/api/dsh-supervisor/action`，通过不可变 CLI 后台执行固定白名单操作，保留请求与结果；未认证回环服务仍不接受写入。详见[工作台操作](workbench.md)。

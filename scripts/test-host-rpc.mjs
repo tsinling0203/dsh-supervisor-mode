@@ -1,4 +1,4 @@
-// Connection owns authentication; this adapter owns a bounded read-only bridge.
+// Connection owns authentication; these adapters bound read and explicit action RPCs.
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
@@ -110,4 +110,39 @@ test('disposed bridge rejects both new reads and results racing with disposal', 
   const count = f.calls.length
   assert.equal((await (await route.fetch(f.request(f.message()))).json()).result.ok, false)
   assert.equal(f.calls.length, count)
+})
+
+test('action route validates the whitelist before execution and keeps request IDs', async t => {
+  const f = await fixture(t)
+  const executions = []
+  const route = workbenchRoute(f.port, () => true, () => true, async payload => { executions.push(payload); return { id: payload.id, state: 'accepted' } })
+  const payload = { id: 'request-1', action: 'continue', job: 'j1', owner: 'mine', token: 'a'.repeat(64), message: 'fix it' }
+  const request = value => f.request({ ...f.message(), method: 'dsh-supervisor/action', payload: value })
+  assert.equal(route.path, '/api/dsh-supervisor/action')
+  for (const extra of [{ action: 'run' }, { command: 'bad' }, { job: '../bad' }, { owner: '' }, { token: 'old' }, { message: '' }, { id: null }, { notice_ids: ['bad'] }]) {
+    assert.equal((await (await route.fetch(request({ ...payload, ...extra }))).json()).result.ok, false)
+  }
+  assert.equal(executions.length, 0); assert.equal(f.calls.length, 0)
+  const response = await (await route.fetch(request(payload))).json()
+  assert.equal(response.result.value.id, payload.id); assert.deepEqual(executions, [payload])
+})
+
+test('action route refuses a mismatched or disposed Host without launching', async t => {
+  const f = await fixture(t); let launches = 0
+  const payload = { id: 'request-1', action: 'verify', job: 'j1', owner: 'mine', token: 'a'.repeat(64) }
+  for (const [matches, active] of [[() => false, () => true], [() => true, () => false]]) {
+    const route = workbenchRoute(f.port, matches, active, async () => { launches++; return {} })
+    const request = f.request({ ...f.message(), method: 'dsh-supervisor/action', payload })
+    assert.equal((await (await route.fetch(request)).json()).result.ok, false)
+  }
+  assert.equal(launches, 0)
+})
+
+test('disposal during the health probe fences action execution', async t => {
+  let active=true,launches=0
+  const f=await fixture(t,(req)=>{if(req.url==='/health.json')active=false;return false})
+  const route=workbenchRoute(f.port,()=>true,()=>active,async()=>{launches++;return {}})
+  const payload={id:'request-1',action:'verify',job:'j1',owner:'mine',token:'a'.repeat(64)}
+  const response=await(await route.fetch(f.request({...f.message(),method:'dsh-supervisor/action',payload}))).json()
+  assert.equal(response.result.ok,false);assert.equal(launches,0)
 })

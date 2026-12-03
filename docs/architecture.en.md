@@ -123,3 +123,5 @@ The Workers workbench uses read-only overview/job/events HTTP endpoints for sess
 | deepseek / pro | dsh | deepseek-flash / deepseek-v4-pro | – | official route |
 | codex | codex | gpt-6.1-sol | high | planning / review / hard tasks |
 | agy | agy | Antigravity default | optional | general CLI, `--new-project` pins cwd |
+
+Five explicit panel actions flow through authenticated Connection → Host → immutable `sw _panel`, recording requests before background CLI execution and checking scope/state tokens under mutation locks. Read HTTP endpoints remain unchanged; event, error and periodic feedback retain their paths. See [workbench](workbench.en.md).

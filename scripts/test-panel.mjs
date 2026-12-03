@@ -6,9 +6,9 @@ import test from 'node:test'
 import vm from 'node:vm'
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-function fixture(fetch = () => { throw new Error('unexpected request') }) {
+function fixture(fetch = () => { throw new Error('unexpected request') }, action = () => { throw new Error('unexpected action') }) {
   let Entry, active
-  const timers = new Map()
+  const timers = new Map(), events = new Map()
   let serial = 0
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
@@ -22,7 +22,9 @@ function fixture(fetch = () => { throw new Error('unexpected request') }) {
     useRef: value => ({ current: value }),
   }
   const ctx = { connection: { rpc: { call: async (channel, method, payload, signal) => {
-    assert.equal(channel, '/api'); assert.equal(method, 'dsh-supervisor/read')
+    assert.equal(channel, '/api')
+    if (method === 'dsh-supervisor/action') return action(payload, { signal })
+    assert.equal(method, 'dsh-supervisor/read')
     const response = await fetch(payload, { signal })
     const value = await response.json()
     return response.ok ? { ok: true, value } : { ok: false, error: { message: value.error || `HTTP ${response.status}` } }
@@ -31,7 +33,8 @@ function fixture(fetch = () => { throw new Error('unexpected request') }) {
     register: (options, component) => { Entry = component; return component },
   } }
   const context = {
-    window: { __ModuleLoader__: { load: definition => { assert.equal(definition.id, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).name); definition.factory(name => { assert.equal(name, 'react'); return React }).apply(ctx) } } },
+    document: { addEventListener: (name, fn) => events.set(name, fn), removeEventListener: name => events.delete(name) },
+    window: { addEventListener: (name, fn) => events.set(name, fn), removeEventListener: name => events.delete(name), crypto: { randomUUID: () => 'test-request-' + ++serial }, __ModuleLoader__: { load: definition => { assert.equal(definition.id, JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).name); definition.factory(name => { assert.equal(name, 'react'); return React }).apply(ctx) } } },
     URL, AbortController, fetch,
     setTimeout: (fn, delay) => { const id = ++serial; timers.set(id, { fn, delay }); return id },
     clearTimeout: id => timers.delete(id),
@@ -47,7 +50,7 @@ function fixture(fetch = () => { throw new Error('unexpected request') }) {
     const node = entry({ sessionId: 'mine' }).tree
     return render(node.type, { ...node.props, open: true }, [null, [], { data, error, loading: false }, 0])
   }
-  return { Entry, entry, render, workbench, timers }
+  return { Entry, entry, render, workbench, timers, events }
 }
 function nodes(tree) { return tree && typeof tree === 'object' ? [tree, ...tree.children.flatMap(nodes)] : [] }
 function text(tree) { return tree && typeof tree === 'object' ? tree.children.map(text).join('') : tree == null || tree === false ? '' : String(tree) }
@@ -177,4 +180,71 @@ test('request deadline reports timeout and schedules only the next completed pol
   assert.equal(f.timers.size, 1)
   assert.equal([...f.timers.values()][0].delay, 3000)
   cleanup(); assert.equal(f.timers.size, 0)
+})
+
+function actions(f, controls, selected = null, message = '') {
+  const expanded = row(f, { job: 'j', state: 'settled', rounds: 1 }, true)
+  const evidence = nodes(expanded.tree).find(x => x.type.name === 'Evidence')
+  const detail = f.render(evidence.type, evidence.props).tree
+  const result = nodes(detail).find(x => x.type.name === 'Result')
+  const tree = f.render(result.type, result.props, [{ data: { controls, commands: {}, round: 1 }, loading: false, error: null }, 0]).tree
+  const node = nodes(tree).find(x => x.type.name === 'Actions')
+  return f.render(node.type, node.props, [selected, message, null, false])
+}
+const controls = () => ({ token: 'a'.repeat(64), owner: 'mine', available: { cancel: false, continue: true, verify: true, review: true, ack: true }, notice_ids: ['notice-1'] })
+
+test('actions are explicit, unavailable actions disabled and history remains read-only', () => {
+  const f = fixture(); const result = actions(f, controls())
+  const cancel = nodes(result.tree).find(x => x.type === 'button' && text(x) === '取消任务')
+  assert.equal(cancel.props.disabled, true)
+  assert.doesNotMatch(text(result.tree), /确认重新验收/)
+  assert.match(text(actions(f, null).tree), /历史轮次只读/)
+  const continuation = actions(f, controls(), 'continue')
+  assert.equal(nodes(continuation.tree).find(x => x.type === 'button' && text(x) === '确认续跑').props.disabled, true)
+})
+
+test('one explicit action submission survives double click and refreshes after admission', async () => {
+  let resolve; const calls = []
+  const f = fixture(undefined, payload => { calls.push(payload); return new Promise(done => { resolve = done }) })
+  const rendered = actions(f, controls(), 'verify')
+  const submit = nodes(rendered.tree).find(x => x.type === 'button' && text(x) === '确认重新验收').props.onClick
+  const first = submit(); await submit(); assert.equal(calls.length, 1)
+  assert.equal(calls[0].action, 'verify'); assert.equal(calls[0].owner, 'mine')
+  resolve({ ok: true, value: { state: 'accepted' } }); await first
+  assert.ok(rendered.updates.some(x => x.update && x.update.text === '操作已提交，结果见上方状态。'))
+  assert.equal(f.timers.size, 0)
+})
+
+test('uncertain response retries the same ID and snapshot even after polling changed state', async () => {
+  const calls = []; const f = fixture(undefined, async payload => { calls.push(payload); return { ok: false, error: { message: 'connection lost' } } })
+  const state = controls(); const rendered = actions(f, state, 'verify')
+  const submit = nodes(rendered.tree).find(x => x.type === 'button' && text(x) === '确认重新验收').props.onClick
+  await submit(); state.token = 'b'.repeat(64); await submit()
+  assert.equal(calls.length, 2); assert.equal(calls[0].id, calls[1].id); assert.equal(calls[1].token, 'a'.repeat(64))
+})
+
+test('ack submits only displayed notice IDs and unmount ignores late results', async () => {
+  let resolve, signal;const calls=[]
+  const f=fixture(undefined,(payload,options)=>{calls.push(payload);signal=options.signal;return new Promise(done=>{resolve=done})})
+  const rendered=actions(f,controls(),'ack');const cleanup=rendered.effects[0].effect()
+  const promise=nodes(rendered.tree).find(x=>x.type==='button'&&text(x)==='标记为已读').props.onClick()
+  assert.deepEqual(Array.from(calls[0].notice_ids),['notice-1'])
+  cleanup();assert.equal(signal.aborted,true);const count=rendered.updates.length
+  resolve({ok:true,value:{state:'accepted'}});await promise
+  assert.equal(rendered.updates.length,count)
+})
+
+test('refresh retains loaded records so expanded rows and action forms stay mounted', () => {
+  const f=fixture(()=>new Promise(()=>{}));const snapshot=data([{job:'j'}]);const rendered=f.workbench(snapshot)
+  const cleanup=rendered.effects[0].effect();const update=rendered.updates[0].update
+  const next=update({data:snapshot,error:'old',loading:false})
+  assert.equal(next.data,snapshot);assert.equal(next.loading,false);assert.equal(next.error,null)
+  cleanup()
+})
+
+test('resizing an open panel clears the old desktop anchor and cleans listeners', () => {
+  const f=fixture();const rendered=f.entry({sessionId:'mine'},[true,false,{top:40,right:1100}])
+  const cleanup=rendered.effects[0].effect();f.events.get('resize')()
+  assert.ok(rendered.updates.some(x=>x.index===2&&x.update===null))
+  cleanup();assert.equal(f.events.size,0)
 })

@@ -143,3 +143,5 @@ Workers 工作台通过只读 overview / job / events HTTP 接口读取会话范
 - 模式：只有 `监督模式`（bundle 130 行 / 5.4 KB）；默认 worker 一律 dsh，codex/opencode/claude 仅显式指定
 
 当前融合版本的离线与真实 DSH 验证、适用边界见[集成记录](reference-integration.md)，后续验收见[账本](integration-plan.md)。
+
+面板的五类显式操作经认证 Connection → Host → 不可变 `sw _panel`，先记录请求，再后台调用现有 CLI；修改锁内复核 owner 与状态 / 轮次凭据。读取 HTTP 不承担写入，事件 / 错误 / 定时反馈路径保持不变。详见[工作台](workbench.md)。

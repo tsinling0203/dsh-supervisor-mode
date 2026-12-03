@@ -22,7 +22,7 @@ See the [architecture guide](docs/architecture.en.md) for component responsibili
 
 ## Workers panel
 
-The conversation-header Workers panel supports session/global scope, task pages, per-round execution and verification evidence, and lifecycle event pages. It reads the current Host through authenticated DSH Connection, including custom service ports. Missing exits and costs stay unknown. The panel is read-only; commands require explicit execution. See the [workbench guide](docs/workbench.en.md).
+The conversation-header Workers panel supports session/global scope, task pages, per-round execution and verification evidence, and lifecycle event pages. It reads the current Host through authenticated DSH Connection, including custom service ports. Missing exits and costs stay unknown. Current rounds support explicit cancellation, continuation, background verification/review and notice acknowledgement; historical rounds stay read-only. See the [workbench guide](docs/workbench.en.md).
 
 ![Task dashboard showing job states, verification results, execution rounds, and recent logs](docs/shots/workers-dashboard.png)
 

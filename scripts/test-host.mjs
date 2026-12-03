@@ -102,13 +102,26 @@ test('Connection bridge registers for the Host lifetime and reads its actual ser
   }
   f.cleanups.push(async () => { for (const dispose of effects.splice(0).reverse()) await dispose() })
   await apply(ctx, { port, keepalive: false })
-  assert.equal(routes.length, 1)
+  assert.equal(routes.length, 2)
+  assert.equal(routes[1].path, '/api/dsh-supervisor/action')
   const request = new Request('http://host/api/dsh-supervisor/read', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ type: 'client-request', rpcId: 'owned', method: 'dsh-supervisor/read', payload: { resource: 'overview', params: { owner: 'session' } } }) })
   const response = await routes[0].fetch(request)
   const result = await response.json()
   assert.equal(result.result.ok, true)
   assert.equal(result.result.value.home, f.workers)
+  await f.run('queue', 'add', 'sample', '--job', 'panel-task', '--cwd', f.root, '--owner', 'mine', '--verify', 'true')
+  const readRequest = new Request('http://host/api/dsh-supervisor/read', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId: 'detail', method: 'dsh-supervisor/read', payload: { resource: 'job', params: { job: 'panel-task', owner: 'mine' } } }) })
+  const detail = (await (await routes[0].fetch(readRequest)).json()).result.value
+  const payload = { id: 'cancel-once', action: 'cancel', job: 'panel-task', owner: 'mine', token: detail.controls.token }
+  const act = async () => (await (await routes[1].fetch(new Request('http://host/api/dsh-supervisor/action', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId: 'action', method: 'dsh-supervisor/action', payload }) }))).json()).result
+  assert.equal((await act()).ok, true)
+  const completed = await until(async () => { const record = JSON.parse(await readFile(join(f.workers, 'jobs/panel-task/panel.json'), 'utf8')); return record.state === 'complete' && record })
+  assert.equal(completed.exit, 0)
+  assert.equal(JSON.parse(await readFile(join(f.workers, 'jobs/panel-task/meta.json'), 'utf8')).state, 'canceled')
+  assert.equal((await act()).value.state, 'complete')
   for (const dispose of effects.splice(0).reverse()) await dispose()
   assert.equal(removed, true)
   assert.equal(await health(port), null)

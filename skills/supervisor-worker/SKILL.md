@@ -228,3 +228,5 @@ sw run "<任务书>" --cwd <项目> --verify "<同一条测试命令>" \
 `supervised-workers` 管**多任务编排**（DAG、调度器、独立 worktree、集成合并门），适合 4–8 个子任务、小时级工程。
 `supervisor-worker`（本技能）管**单个 worker 生命周期**：派发 → settled → 验收 → 同 session 续跑，轻、贴 dsh 原生。
 要编排就先用 DAG 拆，再用本技能逐个 job 派发与验收。
+
+Workers 面板当前轮次可显式取消、续跑、后台复验 / 审查和确认已展示通知；历史轮次只读。状态过期需刷新，超时先核对持久化操作记录，不自动换请求 ID 重派。未知执行仍先检查 `sw recover`，面板不隐式认可未知结果。

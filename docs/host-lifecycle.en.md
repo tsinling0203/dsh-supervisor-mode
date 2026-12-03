@@ -14,7 +14,7 @@ With explicit `autoInstallAssets: false`, the Host runs the preinstalled `SW_HOM
 
 ## Service ownership
 
-The client factory registers under the package name `dsh-supervisor-mode`; both halves declare Connection. The workbench calls authenticated `/api/dsh-supervisor/read` RPC. The Host proxies only its own overview/job/events after checking state root, version, port and keepalive configuration. Browsers no longer connect to their own 8766, and custom Host ports need no client edit. Connection's owner-only exact Fetch route carries bounded reads, never writes or arbitrary destination URLs. See the [workbench guide](workbench.en.md).
+The client factory registers under the package name `dsh-supervisor-mode`; both halves declare Connection. The workbench calls authenticated `/api/dsh-supervisor/read` RPC. The Host proxies only its own overview/job/events after checking state root, version, port and keepalive configuration. Browsers no longer connect to their own 8766, and custom Host ports need no client edit. Connection's owner-only exact Fetch route carries bounded reads, never accepts writes on the read route or arbitrary destination URLs. See the [workbench guide](workbench.en.md).
 
 The Host owns the actual `_serve` child instead of a launcher that immediately exits. Readiness requires `/health.json` with matching state root, port, CLI SHA-256 and keepalive configuration.
 
@@ -87,3 +87,5 @@ The main session's missing-credential error only materialized the real conversat
 The private profile then removed the bundle and cold-restarted: the boot graph contained no client module, overview was absent, and assets/worker records remained. Re-enabling and cold-restarting restored the actual panel's same owner/job/observed exit/gate/events. There was still one round and one unread completion notice; reads neither rewrote job metadata nor created/moved an agent cursor. Presets were never hot-applied and the user's running DSH was untouched. Temporary Host/browser processes were stopped. Evidence is in `/tmp/sw-dsh-host-report.json`.
 
 This validates actual Web hosting on macOS. Desktop IPC, other machines and other operating systems still require their environments. The read bridge does not claim ACP, permission dialogs or live steering.
+
+Panel actions use a separate owner-only Exact Fetch route `/api/dsh-supervisor/action`, dispatching fixed operations through the immutable CLI with durable requests/results. No writes are added to the unauthenticated loopback service. See [workbench actions](workbench.en.md).
