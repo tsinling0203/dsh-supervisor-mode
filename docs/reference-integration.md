@@ -34,7 +34,8 @@
 | Host 资产与服务归属 | 核心已集成 | 内容校验、原子安装、不可变服务快照；真实子进程 / 生命周期管道、兼容借用与共享补位；独立 agent / patrol 也核验实例 / 版本 / 存活响应，单所有者、显式升级保留游标和参数。停用不取消 worker；见[指南](host-lifecycle.md)，真实 DSH 插件启停仍需宿主联调 |
 | 优先级任务池与依赖 DAG | 核心已集成 | `queue add/import/start/stop/retry/export`：P0–P3、同级 FIFO、容量准入、失败依赖阻断、审查/确认/集成门；JSON 事实来源与只读 Markdown，批次日志和不确定性恢复见[指南](queue.md) |
 | 每轮结构化结果与外部长作业 | 核心已集成 | `result get/submit` 与 `jobs attach/status`；报告不可覆盖真实进程证据，按轮保留 gate / 审查；有界本地读取、PID 身份与未知 / stale / 产物检查；必需关联阻断完成门且不自动重派，见[指南](results.md) |
-| 完成操作日志与孤儿恢复 | 核心已集成 | 各次原始 gate / review 独立保存；先记身份再 exec，保护存活后代，`recover` 只补交当前完整凭据；未知结果占位、显式只复验不重跑 worker，巡检告警去重。见[恢复指南](quality-recovery.md)，worker 孤儿事实与通用日志轮转继续实施 |
+| 完成操作日志与孤儿恢复 | 核心已集成 | 各次原始 gate / review 独立保存；先记身份再 exec，保护存活后代，`recover` 只补交当前完整凭据；未知结果占位、显式只复验不重跑 worker，巡检告警去重。见[恢复指南](quality-recovery.md)，通用日志轮转与长期负载联合审计继续实施 |
+| worker 退出事实与监督中断恢复 | 核心已集成 | 独立观察进程保留真实原生命令退出、原始流校验与超时；恢复结果 / session 和有效 gate，不启动替代 worker。观察器也丢失则保持 unknown，取消核验原进程组，原生 ali DSF 中断后同会话续跑已验证；[恢复指南](quality-recovery.md) |
 
 以下能力仍在总体融合目标内继续研究和实施，当前不能称为已经吸收了两个项目的全部功能。
 

@@ -137,7 +137,7 @@ Worker 可选写 `SW_REPORT_FILE` 自动收录。所需长作业未 complete 时
 |---|---|
 | `sw verify <job> [--cmd "<gate>"] [--expect <glob>]` | 复跑 gate，写 `verdict.json`；pass → exit 0 |
 | `sw verify <job> --check` | 不执行 gate，只检查上次通过验收时记录的工作目录与产物指纹；失效 → exit 1 |
-| `sw recover <job> [--apply] [--ack-uncertain]` | 检查完成操作中断；只补交完整当前凭据或确认记录 unknown，不运行任务；[恢复指南](quality-recovery.md) |
+| `sw recover <job> [--apply] [--ack-uncertain]` | 核对 worker / 验收 / 审查中断；恢复实际退出、原会话和完整当前凭据，或确认 unknown，不运行任务；[恢复指南](quality-recovery.md) |
 | `sw verify <job> --allow-test-changes` | 复跑 gate，并明确认可本次测试审计告警；认可记录写入 `verdict.json` |
 | `sw continue <job> "<差异>"` | 用 worker 自己的 session/thread 续跑；settled 后自动重跑 gate |
 | `sw review <job> [--agent codex\|claude\|dsh] [--bg]` | 只读审查 → `jobs/<job>/review.md` + `VERDICT: PASS/FAIL` |
@@ -318,7 +318,7 @@ pipeline 规则（`sw config set pipeline.*`）：
 |---|---|
 | `sw doctor` | 自检：dsh / profile / worker patch / 凭据 / registry |
 | `sw cancel <job>` | 终止 worker 进程组 |
-| `sw reap` | 收尾「进程已死但状态还是 running」的 job |
+| `sw reap` | 按已观察退出事实对账；证据缺失不猜测 stalled、不重派 |
 | `sw prune [--days 7] [--keep 0] [--dry-run]` | 清理 canceled / 超龄终态 job；保留最新 N 项，保护活跃、验收中、执行器未退出、固定及未读通知记录 |
 
 POSIX 上新 worker 使用独立进程组，取消和超时先发 TERM，等待最多 2 秒后发 KILL。

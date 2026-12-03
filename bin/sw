@@ -574,7 +574,9 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             return 1
         meta.clear()
         meta.update(current)
-        meta.update(watcher_pid=os.getpid())
+        meta.update(watcher_pid=os.getpid(), watcher_started=process_started(os.getpid()))
+        write_atomic(rd / "supervision.json", canonical({"job": meta["job"], "round": n, "pid": os.getpid(),
+                     "process_started": meta["watcher_started"], "state": "running", "started": now()}))
         save_meta(d, meta)
     try:
         with workspace_lease(h, d, meta):
@@ -624,6 +626,10 @@ def _run_round(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             if len(current.get("rounds") or []) == n and current.get("watcher_pid") == os.getpid():
                 current.pop("watcher_pid", None)
                 save_meta(d, current)
+            supervision = load_json(rd / "supervision.json") or {}
+            if supervision.get("pid") == os.getpid() and supervision.get("round") == n:
+                supervision.update(state="released", ended=now())
+                write_atomic(rd / "supervision.json", canonical(supervision))
 
 
 def _mirror(line: str) -> None:
@@ -682,10 +688,16 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
                 err.close()
                 ev_out.close()
                 return 1
-            proc = subprocess.Popen(cmd, cwd=meta["cwd"], stdin=stdin_arg,
-                                    stdout=ev_out, stderr=err, text=True,
-                                    encoding="utf-8", errors="replace", env=env_worker,
-                                    start_new_session=os.name != "nt")
+            intent = {"v": 1, "id": uuid.uuid4().hex, "job": meta["job"], "round": n,
+                      "agent": agent_of(meta), "provider": meta.get("provider"), "model": meta.get("model"),
+                      "cwd": meta["cwd"], "timeout": meta.get("timeout") or 0,
+                      "supervisor_pid": os.getpid(), "supervisor_started": process_started(os.getpid()), "started": now()}
+            write_atomic(rd / "worker-intent.json", canonical(intent))
+            meta["worker_pending"] = intent
+            save_meta(d, meta)
+            proc = tracked_launch(rd, cmd, meta["cwd"], worker=intent, stdin=stdin_arg,
+                                  stdout=ev_out, stderr=err, text=True,
+                                  encoding="utf-8", errors="replace", env=env_worker)
             meta.update(state="running", started=meta.get("started") or now(), pid=proc.pid,
                         pgid=proc.pid if os.name != "nt" else None,
                         process_started=process_started(proc.pid))
@@ -889,6 +901,7 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         if deadline and time.monotonic() > deadline:
             timed_out = True
             deadline = None
+            write_atomic(rd / "stop-request.json", canonical({"intent": intent["id"], "reason": "timeout", "at": now()}))
             stop_worker(meta, proc)
         time.sleep(0.4)
 
@@ -899,22 +912,31 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         code = proc.wait()
     ev_out.close(); err.close()
 
-    (rd / "result.md").write_text(final_text + "\n", "utf-8")
+    wrapper_exit = code
+    try:
+        observation = worker_observation(d, meta, n)
+        execution = observation["execution"]
+        summary = observation["summary"]
+        code, outcome = execution["exit"], execution["outcome"]
+        if summary is not None:
+            final_text, turn_error = summary["text"], summary["error"]
+            if summary["session"]:
+                meta["session_id"] = summary["session"]
+                rec["session_id"] = summary["session"]
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        code, outcome = None, "unknown"
+        execution.update(state="unknown", exit=None, outcome="unknown", ended=now(), error=str(error))
+    execution["wrapper_exit"] = wrapper_exit
     if timed_out:
         outcome = "timeout"
-    elif turn_error:
-        outcome = "error"
-    elif code != 0:
-        outcome = "failed"
-    elif not final_text.strip():
-        outcome = "empty"
-    else:
-        outcome = "ok"
-
-    rec.update(exit=code, ended=now(), outcome=outcome, error=brief(turn_error, 400))
-    execution.update(state="exited", exit=code, ended=rec["ended"], outcome=outcome,
-                     timed_out=timed_out, error=brief(turn_error, 400))
+        execution.update(outcome="timeout", timed_out=True)
+    (rd / "result.md").write_text(final_text + "\n", "utf-8")
+    rec.update(exit=code, ended=execution["ended"], outcome=outcome, error=brief(turn_error or execution.get("error"), 400))
     write_atomic(rd / "execution.json", json.dumps(execution, ensure_ascii=False, indent=2))
+    if (code is None and execution.get("state") != "not_started") or outcome == "unknown":
+        meta.setdefault("quality_uncertain", {})["worker"] = {"round": n, "reason": "worker exit or event evidence is incomplete", "logs": str(rd)}
+    else:
+        meta.pop("worker_pending", None)
     if (rd / "report-input.json").exists():
         try:
             submit_report(h, d, n, bounded_json(rd / "report-input.json", 8192), source="worker_file")
@@ -930,10 +952,10 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
         current = load_meta(d)
         if len(current.get("rounds") or []) > n:
             return 0
-        if current.get("state") != "canceled" and meta.get("verify_cmd") and not meta.get("verdict"):
+        if current.get("state") != "canceled" and not meta.get("worker_pending") and not worker_process_busy(d, meta) and meta.get("verify_cmd") and not meta.get("verdict"):
             meta["verification_pid"] = os.getpid()
         save_meta(d, meta)
-    if meta.get("state") != "canceled" and meta.get("verify_cmd") and not meta.get("verdict"):
+    if meta.get("state") != "canceled" and not meta.get("worker_pending") and not worker_process_busy(d, meta) and meta.get("verify_cmd") and not meta.get("verdict"):
         try:
             run_verify(h, d, meta, cmd=meta["verify_cmd"], expect=meta.get("expect") or [], _lease_held=True)
         except Exception as e:
@@ -941,6 +963,9 @@ def _run_once(h: Path, d: Path, meta: dict, n: int, rd: Path, task: str,
             save_meta(d, meta)
             registry(h, "verify", meta, verdict="error", error=repr(e))
 
+    if meta.get("state") != "canceled" and outcome == "ok" and meta.get("verify_cmd") and not meta.get("verdict") and not meta.get("verification_pending"):
+        meta.setdefault("quality_uncertain", {})["verify"] = {"round": n, "reason": "worker completion awaits gate-only verification", "logs": str(rd)}
+        save_meta(d, meta)
     if meta.get("queue") and meta.get("state") == "verified" and (
             meta["queue"].get("require_review") or pipeline_config(h).get("autoReview")):
         review = argparse.Namespace(home=str(h), job=meta["job"], agent=pipeline_config(h).get("reviewAgent") or "dsh",
@@ -1108,14 +1133,19 @@ def attempt_dir(d: Path, meta: dict, kind: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=kind + "-", dir=str(base)))
 
 
-def tracked_launch(logs: Path, argv: list, cwd: str, **kwargs):
+def tracked_launch(logs: Path, argv: list, cwd: str, worker=None, **kwargs):
     """The exec child records its identity before running any actual command."""
     launch = {"v": 1, "id": uuid.uuid4().hex, "argv": argv, "cwd": str(Path(cwd).resolve()),
               "supervisor_pid": os.getpid(), "supervisor_started": process_started(os.getpid()), "started": now()}
+    if worker:
+        launch["worker"] = worker
     write_atomic(logs / "launch.json", canonical(launch))
     write_atomic(logs / "process.json", canonical({**launch, "state": "starting"}))
     try:
-        return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_exec", "--logs", str(logs)],
+        args = [sys.executable, str(Path(__file__).resolve()), "_exec", "--logs", str(logs)]
+        if worker:
+            args.append("--observe")
+        return subprocess.Popen(args,
                                 cwd=cwd, start_new_session=os.name != "nt", **kwargs)
     except OSError as error:
         write_atomic(logs / "process.json", canonical({**launch, "state": "not_started", "error": str(error)}))
@@ -1124,21 +1154,207 @@ def tracked_launch(logs: Path, argv: list, cwd: str, **kwargs):
 
 def cmd_exec(a) -> int:
     logs = Path(a.logs).resolve()
-    with file_lock(logs / "launch.lock"):
+    if getattr(a, "observe", False):
+        return observe_worker(logs)
+    name = "engine" if getattr(a, "inner", False) else "process"
+    with file_lock(logs / ("engine.launch.lock" if name == "engine" else "launch.lock")):
         launch = bounded_json(logs / "launch.json", 1048576)
-        current = bounded_json(logs / "process.json", 1048576)
+        current = bounded_json(logs / (name + ".json"), 1048576)
         if current.get("state") != "starting" or current.get("id") != launch.get("id"):
             return 125  # Recovery fenced a delayed launcher before it ran business code.
         process = {**launch, "pid": os.getpid(), "pgid": os.getpgrp() if os.name != "nt" else None,
                    "process_started": process_started(os.getpid()), "state": "running"}
-        write_atomic(logs / "process.json", canonical(process))
+        write_atomic(logs / (name + ".json"), canonical(process))
         try:
             os.chdir(launch["cwd"])
             os.execvpe(launch["argv"][0], launch["argv"], os.environ)
         except OSError as error:
             process.update(state="exited", exit=127, ended=now(), error=str(error))
-            write_atomic(logs / "process.json", canonical(process))
+            write_atomic(logs / (name + ".json"), canonical(process))
             return 127
+
+
+def log_receipt(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("worker log must be a regular file")
+    digest, size = hashlib.sha256(), 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1048576), b""):
+            digest.update(chunk); size += len(chunk)
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def observe_worker(logs: Path) -> int:
+    """Independent exit witness; it survives loss of the supervising CLI."""
+    with file_lock(logs / "launch.lock"):
+        launch = bounded_json(logs / "launch.json", 1048576)
+        current = bounded_json(logs / "process.json", 1048576)
+        if current.get("state") != "starting" or current.get("id") != launch.get("id"):
+            return 125
+        owner = {**launch, "pid": os.getpid(), "pgid": os.getpgrp() if os.name != "nt" else None,
+                 "process_started": process_started(os.getpid()), "state": "running"}
+        write_atomic(logs / "process.json", canonical(owner))
+        write_atomic(logs / "engine.json", canonical({**launch, "state": "starting"}))
+        child = None
+        stopping, timed_out = False, False
+        def terminate(*_):
+            nonlocal stopping
+            stopping = True
+            if child is not None and child.poll() is None:
+                child.terminate()
+        old = signal.signal(signal.SIGTERM, terminate)
+        try:
+            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_exec", "--logs", str(logs), "--inner"], cwd=launch["cwd"])
+        except OSError as error:
+            write_atomic(logs / "engine.json", canonical({**launch, "state": "not_started", "error": str(error)}))
+            signal.signal(signal.SIGTERM, old)
+            raise
+    timeout = (launch.get("worker") or {}).get("timeout") or 0
+    deadline = time.monotonic() + timeout if timeout else None
+    stop_at = None
+    while child.poll() is None:
+        if deadline and time.monotonic() >= deadline and not stopping:
+            timed_out = True
+            terminate()
+            if os.name != "nt" and os.getpgrp() == os.getpid():
+                os.killpg(os.getpid(), signal.SIGTERM)
+        if stopping:
+            stop_at = stop_at or time.monotonic()
+            if time.monotonic() - stop_at >= 1:
+                child.kill()
+        time.sleep(0.05)
+    code = child.wait()
+    engine = bounded_json(logs / "engine.json", 1048576)
+    engine.update(state="exited", exit=code, ended=now())
+    write_atomic(logs / "engine.json", canonical(engine))
+    observed = {"v": 1, "source": "worker_exit_witness", "launch_id": launch["id"], "worker": launch["worker"],
+                "state": "exited", "exit": code, "engine_pid": child.pid,
+                "engine_started": engine.get("process_started"), "witness_pid": os.getpid(),
+                "witness_started": owner["process_started"], "ended": now(), "timed_out": timed_out,
+                "termination_requested": stopping}
+    write_atomic(logs / "observed-exit.json", canonical(observed))  # Preserve exit even if hashing fails.
+    try:
+        observed["events"] = log_receipt(logs / "events.jsonl")
+        observed["stderr"] = log_receipt(logs / "stderr.log")
+    except (OSError, ValueError) as error:
+        observed["log_error"] = str(error)
+    write_atomic(logs / "observed-exit.json", canonical(observed))
+    owner.update(state="exited", exit=code, ended=observed["ended"])
+    write_atomic(logs / "process.json", canonical(owner))
+    signal.signal(signal.SIGTERM, old)
+    if stopping and os.name != "nt" and os.getpgrp() == os.getpid():
+        os.killpg(os.getpid(), signal.SIGKILL)  # Receipt is durable; also clean TERM-resistant descendants.
+    if code < 0 and os.name != "nt":
+        signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+    return code
+
+
+def worker_event_summary(path: Path, agent: str) -> dict:
+    text, session, error = "", None, None
+    with path.open("rb") as stream:
+        while True:
+            line = stream.readline(1048577)
+            if not line:
+                break
+            if len(line) > 1048576:
+                raise ValueError("worker event exceeds 1 MiB; retain raw output for inspection")
+            if not line.lstrip().startswith(b"{"):
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError("worker event must be an object")
+            kind = obj.get("type")
+            if agent == "codex":
+                if kind == "thread.started": session = obj.get("thread_id") or session
+                if kind == "item.completed" and (obj.get("item") or {}).get("type") == "agent_message": text = obj["item"].get("text") or text
+                if kind in ("error", "turn.failed"): error = obj.get("message") or (obj.get("error") or {}).get("message") or "codex error"
+            elif agent == "agy":
+                event = obj.get("event")
+                if event == "init": session = obj.get("conversation_id") or (obj.get("init") or {}).get("conversation_id") or session
+                if event == "step_update" and (obj.get("step_update") or {}).get("step_type") == "agent_response" and obj["step_update"].get("state") == "ACTIVE": text += obj["step_update"].get("text_delta") or ""
+                if event == "result":
+                    result = obj.get("result") or {}; text = result.get("response") or text; session = result.get("conversation_id") or session
+                    if result.get("status") not in (None, "SUCCESS"): error = "agy status=" + str(result["status"])
+            elif agent == "opencode":
+                session = obj.get("sessionID") or session
+                if kind == "text": text = (obj.get("part") or {}).get("text") or text
+                if kind == "step_finish" and (obj.get("part") or {}).get("reason") == "error": error = "opencode step error"
+            elif agent == "claude":
+                if kind == "system" and obj.get("subtype") == "init": session = obj.get("session_id") or session
+                if kind == "result": text = obj.get("result") or text; session = obj.get("session_id") or session
+                if kind == "assistant":
+                    for block in (obj.get("message") or {}).get("content") or []:
+                        if isinstance(block, dict) and block.get("type") == "text": text = block.get("text") or text
+            else:
+                if kind == "session": session = obj.get("sessionId") or session
+                if kind in ("text", "final"): text = obj.get("text") or text
+                if kind == "error": error = obj.get("message") or "dsh error"
+                if kind == "status" and obj.get("phase") == "turn_end" and (obj.get("reason") or {}).get("kind") == "error": error = (obj["reason"].get("error") or {}).get("message") or "dsh error"
+            if not isinstance(text, str) or len(text) > 8388608 or (session is not None and not isinstance(session, str)):
+                raise ValueError("worker response is invalid or exceeds 8 MiB; retain raw output")
+    if len(text.encode("utf-8")) > 8388608:
+        raise ValueError("worker response exceeds 8 MiB in UTF-8; retain raw output")
+    return {"text": text, "session": session, "error": error}
+
+
+def worker_observation(d: Path, meta: dict, n: int) -> dict:
+    """Read observed exits independently of the mutable job outcome."""
+    rd = d / f"r{n}"
+    observed_path = rd / "observed-exit.json"
+    if not observed_path.exists():
+        legacy = load_json(rd / "execution.json") or {}
+        if (rd / "worker-intent.json").exists():
+            intent = bounded_json(rd / "worker-intent.json", 1048576)
+            launch = load_json(rd / "launch.json") or {}
+            if launch.get("worker") != intent or legacy.get("launch_id") != launch.get("id"):
+                raise ValueError("worker has no observed exit bound to this launch")
+        if (legacy.get("source") == "worker_process" and legacy.get("job") == meta["job"] and legacy.get("round") == n
+                and legacy.get("state") == "exited" and type(legacy.get("exit")) is int):
+            try:
+                text = (rd / "result.md").read_text() if (rd / "result.md").is_file() and (rd / "result.md").stat().st_size <= 8388608 else ""
+                summary = {"text": text.rstrip("\n"), "session": legacy.get("session_id") or meta.get("session_id"), "error": legacy.get("error")}
+            except (OSError, ValueError) as error:
+                summary = None
+                legacy = {**legacy, "log_error": str(error)}
+            return {"execution": legacy, "summary": summary}
+        raise ValueError("worker has no observed native exit")
+    launch = bounded_json(rd / "launch.json", 1048576)
+    intent = bounded_json(rd / "worker-intent.json", 1048576)
+    observed = bounded_json(observed_path, 1048576)
+    engine = bounded_json(rd / "engine.json", 1048576)
+    process = bounded_json(rd / "process.json", 1048576)
+    if (launch.get("worker") != intent or observed.get("worker") != intent or intent.get("job") != meta["job"]
+            or intent.get("round") != n or intent.get("cwd") != meta["cwd"] or intent.get("agent") != agent_of(meta)
+            or observed.get("source") != "worker_exit_witness" or observed.get("state") != "exited"
+            or observed.get("launch_id") != launch.get("id") or type(observed.get("exit")) is not int
+            or engine.get("state") != "exited" or engine.get("exit") != observed["exit"]
+            or engine.get("id") != launch["id"] or engine.get("pid") != observed.get("engine_pid")
+            or engine.get("process_started") != observed.get("engine_started")
+            or process.get("pid") != observed.get("witness_pid") or process.get("process_started") != observed.get("witness_started")):
+        raise ValueError("worker exit witness does not match this launch and round")
+    summary, log_error = None, None
+    try:
+        for name, key in (("events.jsonl", "events"), ("stderr.log", "stderr")):
+            if observed.get(key) != log_receipt(rd / name):
+                raise ValueError("worker log receipt is missing or stale: " + name)
+        summary = worker_event_summary(rd / "events.jsonl", intent["agent"])
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        log_error = str(error)
+    stop = load_json(rd / "stop-request.json") or {}
+    timed_out = bool(observed.get("timed_out") or (stop.get("intent") == intent["id"] and stop.get("reason") == "timeout"))
+    code = observed["exit"]
+    launch_error = engine.get("error")
+    outcome = "error" if launch_error else "timeout" if timed_out else "failed" if code else "unknown" if summary is None else "error" if summary["error"] else "empty" if not summary["text"].strip() else "ok"
+    execution = {"v": 1, "source": "worker_process", "observed_by": "worker_exit_witness", "job": meta["job"], "round": n,
+                 "state": "not_started" if launch_error else "exited", "pid": observed["witness_pid"], "pgid": process.get("pgid"),
+                 "process_started": observed["witness_started"], "engine_pid": observed["engine_pid"],
+                 "engine_started": observed.get("engine_started"), "started": launch["started"], "ended": observed["ended"],
+                 "exit": None if launch_error else code, "launch_exit": code if launch_error else None, "native_started": not bool(launch_error),
+                 "agent": intent["agent"], "provider": intent.get("provider"), "model": intent.get("model"),
+                 "cwd": intent["cwd"], "outcome": outcome, "timed_out": timed_out,
+                 "error": launch_error or (summary or {}).get("error"), "log_error": log_error, "launch_id": launch["id"]}
+    return {"execution": execution, "summary": summary}
 
 
 def finish_tracked(logs: Path, code: int) -> None:
@@ -1660,6 +1876,8 @@ def run_verify(h: Path, d: Path, meta: dict, cmd: str, expect: list[str],
                 raise ValueError("worker round changed before verification")
             if current.get("state") in ("queued", "running", "canceled"):
                 raise ValueError("verification requires a settled worker")
+            if current.get("worker_pending") or worker_process_busy(d, current):
+                raise ValueError("worker observation is still active or uncertain; inspect sw recover before verification")
             if current.get("verification_pending") or current.get("review_pending") or queue_action_alive(d, current):
                 raise ValueError("completion action is active or uncertain; inspect sw recover before verification")
             if current.get("verification_pid") and current["verification_pid"] != os.getpid():
@@ -1828,6 +2046,9 @@ def cmd_verify(a) -> int:
                 if current.get("verification_pid") == os.getpid() and not current.get("verification_pending"):
                     current.pop("verification_pid", None)
                     save_meta(d, current)
+    completed = load_meta(d)
+    if completed.get("worker_recovery") and not completed.get("quality_uncertain") and not completed.get("verification_pending") and not completed.get("review_pending"):
+        emit_notice(h, d, completed)
     print(json.dumps({"job": a.job, **{k: v[k] for k in ("verdict", "exit", "expect_ok")},
                       "file": str(d / "verdict.json")}, ensure_ascii=False))
     return 0 if v["verdict"] == "pass" else 1
@@ -1850,7 +2071,10 @@ def quality_status(h: Path, d: Path, meta: dict, kind: str) -> dict:
             logs = quality_logs(d, pending)
             if logs.name != pending["id"] or bounded_json(logs / "operation.json", 1048576) != pending:
                 raise ValueError("completion intent does not match its immutable operation record")
-        supervisor = identity_state(pending.get("pid"), pending.get("process_started"))
+        supervision = load_json(d / f"r{pending.get('round')}" / "supervision.json") or {}
+        released = (supervision.get("state") == "released" and supervision.get("job") == meta["job"] and supervision.get("round") == pending.get("round")
+                    and supervision.get("pid") == pending.get("pid") and supervision.get("process_started") == pending.get("process_started"))
+        supervisor = "gone" if released else identity_state(pending.get("pid"), pending.get("process_started"))
         if supervisor in ("active", "unknown"):
             result.update(state="active" if supervisor == "active" else "unknown", reason="supervisor is live or its identity is unconfirmed")
             return result
@@ -1965,9 +2189,192 @@ def recover_quality(h: Path, d: Path, apply=False, acknowledge=False) -> dict:
 
 def cmd_recover(a) -> int:
     h = home(a)
-    result = recover_quality(h, job_dir(h, a.job), a.apply, a.ack_uncertain)
+    d = job_dir(h, a.job)
+    worker = recover_worker(h, d, a.apply, a.ack_uncertain)
+    result = recover_quality(h, d, a.apply, a.ack_uncertain)
+    result["actions"].append(worker)
+    result["applied"] = result["applied"] or bool(worker.get("recovered"))
+    if worker.get("recovered") and not result.get("notification_delivered"):
+        meta = load_meta(d)
+        if not meta.get("quality_uncertain") and not meta.get("verification_pending") and not meta.get("review_pending"):
+            try:
+                result["notification_delivered"] = emit_notice(h, d, meta)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                result["notification_error"] = str(error)
+    if worker.get("observation"):
+        observation = worker["observation"]
+        summary = observation.get("summary")
+        worker["observation"] = {"execution": observation["execution"], "summary":
+                                 {"chars": len(summary["text"]), "preview": brief(summary["text"], 1200), "session": summary.get("session"), "error": summary.get("error")} if summary else None}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 3 if any((row["state"] in ("unknown", "orphan_active", "interrupted") or (a.apply and row["state"] == "active")) and not row.get("recovered") for row in result["actions"]) else 0
+
+
+def worker_status(h: Path, d: Path, meta: dict) -> dict:
+    n = len(meta.get("rounds") or [])
+    result = {"kind": "worker", "round": n, "state": "none"}
+    if not n:
+        return result
+    rd = d / f"r{n}"
+    cached = load_json(rd / "execution.json") or {}
+    mismatch = (meta.get("state") != "canceled" and cached.get("state") == "exited"
+                and cached.get("source") == "worker_process" and cached.get("outcome") != meta.get("outcome"))
+    if not (meta.get("worker_pending") or meta.get("state") in ("queued", "running") or (meta.get("quality_uncertain") or {}).get("worker") or mismatch):
+        return result
+    result.update(state="unknown", logs=str(rd), reason=None)
+    try:
+        intent = bounded_json(rd / "worker-intent.json", 1048576) if (rd / "worker-intent.json").exists() else None
+        if intent and (intent.get("job") != meta["job"] or intent.get("round") != n or intent.get("cwd") != meta["cwd"] or
+                       (meta.get("worker_pending") and meta["worker_pending"] != intent)):
+            raise ValueError("worker intent does not match current metadata")
+        result["intent"] = intent
+        supervisors = [(meta.get("watcher_pid"), meta.get("watcher_started")), (meta.get("launcher_pid"), meta.get("launcher_started"))]
+        if intent:
+            supervisors.append((intent.get("supervisor_pid"), intent.get("supervisor_started")))
+        supervision = load_json(rd / "supervision.json") or {}
+        if supervision.get("job") == meta["job"] and supervision.get("round") == n:
+            supervisors.append((supervision.get("pid"), supervision.get("process_started")))
+        for pid, expected in set(supervisors):
+            if pid:
+                if (supervision.get("state") == "released" and supervision.get("job") == meta["job"] and supervision.get("round") == n
+                        and supervision.get("pid") == pid and supervision.get("process_started") == expected):
+                    continue
+                state = identity_state(pid, expected)
+                if state != "gone":
+                    result.update(state="active" if state == "active" else "unknown", reason="worker supervisor is live or unconfirmed")
+                    return result
+        process = bounded_json(rd / "process.json", 1048576) if (rd / "process.json").exists() else {}
+        engine = bounded_json(rd / "engine.json", 1048576) if (rd / "engine.json").exists() else {}
+        result["process"] = process
+        result["engine"] = engine
+        # A late pre-exec launcher is fenced under its launch lock when applying.
+        pre_exec = bool(intent and ((process.get("state") == "starting" and not process.get("pid")) or
+                                   (engine.get("state") == "starting" and not engine.get("pid") and identity_state(process.get("pid"), process.get("process_started")) == "gone")))
+        if not pre_exec:
+            candidates = [process, engine] if process else [{"pid": meta.get("pid"), "pgid": meta.get("pgid"), "process_started": meta.get("process_started")}]
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                if not candidate.get("pid") and meta.get("state") == "queued" and not intent:
+                    continue  # Publishing a terminal state fences a late _run admission.
+                state = action_process_state(candidate)
+                if state in ("active", "unknown"):
+                    result.update(state="orphan_active" if state == "active" else "unknown", reason="worker/observer/group is still live or its identity is unconfirmed")
+                    return result
+        if pre_exec:
+            result.update(state="interrupted", phase="pre_exec", reason="supervisor vanished before native execution; inspect before fencing")
+            return result
+        try:
+            observation = worker_observation(d, meta, n)
+        except ValueError as error:
+            if meta.get("state") == "canceled":
+                result.update(state="ready_commit", reason="cancellation confirmed after all recorded worker processes exited; native exit remains unknown")
+                return result
+            result.update(state="interrupted", reason=str(error))
+            return result
+        result["observation"] = observation
+        execution = observation["execution"]
+        if meta.get("state") == "canceled":
+            result.update(state="ready_commit", reason="cancellation remains terminal; preserve any observed native exit")
+            return result
+        if execution.get("outcome") not in ("ok", "failed", "error", "empty", "timeout", "canceled"):
+            result.update(state="interrupted", reason="native exit is known but event evidence is incomplete")
+            return result
+        if execution["outcome"] == "ok" and (not observation.get("summary") or not observation["summary"]["text"].strip()):
+            result.update(state="interrupted", reason="successful exit lacks a recoverable final result")
+            return result
+        result.update(state="ready_commit", reason="observed native exit and result can be restored without execution")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
+        result.update(state="unknown", reason=str(error))
+    return result
+
+
+def recover_worker(h: Path, d: Path, apply=False, acknowledge=False) -> dict:
+    """Restore actual worker facts, never launch a replacement or run completion commands."""
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        status = worker_status(h, d, meta)
+        if not apply or status["state"] not in ("ready_commit", "interrupted"):
+            return status
+        if status["state"] == "interrupted" and not acknowledge:
+            status["requires_acknowledgement"] = True
+            return status
+        n, rd = status["round"], Path(status["logs"])
+        before = {key: meta.get(key) for key in ("state", "outcome", "result", "worker_pending", "watcher_pid", "launcher_pid")}
+        # Fence both layers. An exec child publishes its PID before running native code.
+        for lock_name, name in (("launch.lock", "process.json"), ("engine.launch.lock", "engine.json")):
+            with file_lock(rd / lock_name):
+                process = load_json(rd / name) or {}
+                if process.get("state") == "starting":
+                    process.update(state="not_started", ended=now(), recovery="fenced abandoned worker launch")
+                    write_atomic(rd / name, canonical(process))
+                elif process and action_process_state(process) in ("active", "unknown"):
+                    status.update(state="unknown", reason="worker process became live during recovery")
+                    return status
+        observation = status.get("observation")
+        if observation:
+            execution, summary = observation["execution"], observation.get("summary")
+            if (rd / "execution.json").exists() and not (rd / "execution-before-recovery.json").exists():
+                write_atomic(rd / "execution-before-recovery.json", (rd / "execution.json").read_text())
+            write_atomic(rd / "execution.json", canonical(execution))
+            if summary:
+                write_atomic(rd / "result.md", summary["text"] + "\n")
+                meta["result"] = {"chars": len(summary["text"]), "preview": brief(summary["text"], 1200), "file": str(rd / "result.md")}
+                if summary.get("session"):
+                    meta["session_id"] = summary["session"]
+            code = execution["exit"]
+            ended = execution.get("ended") or now()
+        else:
+            code, ended = None, now()
+        canceled = meta.get("state") == "canceled"
+        outcome = observation["execution"]["outcome"] if observation and status["state"] == "ready_commit" else "unknown"
+        meta.update(state="canceled" if canceled else "settled", outcome="canceled" if canceled else outcome, settled=ended,
+                    watcher_pid=None, watcher_started=None, launcher_pid=None, launcher_started=None, pid=None, pgid=None, process_started=None)
+        meta.pop("worker_pending", None)
+        meta["confirmation"] = None
+        rec = round_rec(meta, n)
+        rec.update(exit=code, outcome=meta["outcome"], ended=ended)
+        if status["state"] == "interrupted":
+            meta.setdefault("quality_uncertain", {})["worker"] = {"round": n, "reason": status["reason"], "logs": str(rd)}
+            status["recovered"] = "worker_interruption_recorded"
+        else:
+            (meta.get("quality_uncertain") or {}).pop("worker", None)
+            status["recovered"] = "worker_facts_restored"
+            # Only a complete current gate may restore verified; otherwise request gate-only work.
+            receipt = load_json(d / "verdict.json") or {}
+            gate_restored = False
+            if not canceled and meta.get("verify_cmd") and receipt.get("operation") and receipt.get("cmd") == meta["verify_cmd"] and receipt.get("expect") == (meta.get("expect") or []):
+                try:
+                    logs = quality_logs(d, receipt)
+                    pending = bounded_json(logs / "operation.json", 1048576)
+                    if not meta.get("verification_pending") or meta["verification_pending"].get("id") == pending["id"]:
+                        check = quality_status(h, d, {**meta, "verification_pending": pending}, "verify")
+                        if check["state"] == "ready_commit":
+                            publish_verdict(h, d, meta, check["receipt"])
+                            meta.pop("verification_pending", None); meta.pop("verification_pid", None)
+                            gate_restored = True
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            if not canceled and outcome == "ok" and meta.get("verify_cmd") and not gate_restored:
+                meta.setdefault("quality_uncertain", {})["verify"] = {"round": n, "logs": str(rd), "reason": "worker recovered; explicitly verify the current delivery"}
+                meta["verdict"] = {"verdict": "unknown", "round": n, "reason": "gate-only verification required"}
+        meta["worker_recovery"] = {"round": n, "at": now(), "state": status["recovered"], "logs": str(rd)}
+        write_atomic(rd / "worker-recovery.json", canonical({**meta["worker_recovery"], "before": before, "reason": status["reason"]}))
+        save_meta(d, meta)
+        registry(h, "worker_recovered", meta, round=n, action=status["recovered"], exit=code)
+    return status
+
+
+def worker_process_busy(d: Path, meta: dict) -> bool:
+    n = len(meta.get("rounds") or [])
+    try:
+        for name in ("process.json", "engine.json"):
+            path = d / f"r{n}" / name
+            if path.exists() and action_process_state(bounded_json(path, 1048576)) in ("active", "unknown"):
+                return True
+        return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True
 
 
 # ---------------------------------------------------------------- 通知
@@ -2501,7 +2908,7 @@ def cmd_continue(a) -> int:
             return 1
         if meta.get("state") in ("queued", "running"):
             die("worker is already queued or running; wait or cancel before continuing")
-        if meta.get("verification_pid") or meta.get("review_pending") or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
+        if meta.get("worker_pending") or worker_process_busy(d, meta) or meta.get("verification_pid") or meta.get("review_pending") or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
             die("execution or completion action is still active or uncertain; inspect it before continuing")
         if meta.get("quality_uncertain") and not getattr(a, "ack_uncertain", False):
             die("completion outcome is uncertain; inspect sw recover and explicitly acknowledge business retry")
@@ -2678,6 +3085,11 @@ def submit_report(h: Path, d: Path, number: int, report: dict, source="cli") -> 
 
 
 def process_evidence(d: Path, meta: dict, n: int) -> dict:
+    if (d / f"r{n}" / "observed-exit.json").exists():
+        try:
+            return worker_observation(d, meta, n)["execution"]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
     evidence = load_json(d / f"r{n}" / "execution.json")
     if evidence and evidence.get("job") == meta["job"] and evidence.get("round") == n:
         return evidence
@@ -2703,7 +3115,7 @@ def cmd_result(a) -> int:
                   "verification": load_json(d / f"r{n}" / "verdict.json"),
                   "review": load_json(d / f"r{n}" / "review.json"),
                   "quality": {"directory": str(d / f"r{n}" / "quality"),
-                              **({key: meta.get(key) for key in ("verification_pending", "review_pending", "quality_uncertain")} if n == len(meta.get("rounds") or []) else {})},
+                              **({key: meta.get(key) for key in ("worker_pending", "worker_recovery", "verification_pending", "review_pending", "quality_uncertain")} if n == len(meta.get("rounds") or []) else {})},
                   "jobs": observe_links(h, d, meta, n)}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -2902,6 +3314,8 @@ def summarize(d: Path, meta: dict) -> dict:
         "retired": bool(meta.get("retired")),
         "result_preview": (meta.get("result") or {}).get("preview"),
         "notice_pending": pending_notice(d),
+        "worker_recovery": meta.get("worker_recovery"), "worker_pending": meta.get("worker_pending"),
+        "quality_uncertain": meta.get("quality_uncertain") or {},
         "structured_result": {"round": n, "summary": report["report"]["summary"], "source": report["source"],
                               "file": str(d / f"r{n}" / "report.json")} if report else None,
         "dir": str(d),
@@ -3179,28 +3593,47 @@ def stop_worker(meta: dict, proc=None) -> None:
     signal_process(getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
+def worker_control_process(d: Path, meta: dict) -> dict:
+    n = len(meta.get("rounds") or [])
+    rd = d / f"r{n}"
+    if not (rd / "worker-intent.json").exists() or not (rd / "process.json").exists():
+        return meta
+    with file_lock(rd / "launch.lock"):
+        intent = bounded_json(rd / "worker-intent.json", 1048576)
+        launch = bounded_json(rd / "launch.json", 1048576)
+        process = bounded_json(rd / "process.json", 1048576)
+        if intent.get("job") != meta["job"] or intent.get("round") != n or launch.get("worker") != intent or process.get("id") != launch.get("id"):
+            raise ValueError("worker control record does not match this job")
+        if process.get("state") == "starting":
+            process.update(state="not_started", ended=now(), recovery="canceled before worker launch")
+            write_atomic(rd / "process.json", canonical(process))
+            return {}
+        return process
+
+
 def cmd_cancel(a) -> int:
     h = home(a)
     d = job_dir(h, a.job)
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
-        worker_active = meta.get("state") in ("queued", "running")
+        worker_active = meta.get("state") in ("queued", "running") or bool(meta.get("worker_pending")) or worker_process_busy(d, meta)
         if meta.get("queue") and meta.get("state") == "queued" and meta["queue"].get("admission") == "admitted" and meta.get("rounds") and not any(
                 job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
             meta["queue"]["admission"] = "uncertain"
-        if meta.get("state") not in ("queued", "running") and not job_alive(meta.get("verification_pid")) and not job_alive(meta.get("watcher_pid")):
+        if not worker_active and not job_alive(meta.get("verification_pid")) and not job_alive(meta.get("watcher_pid")):
             print(json.dumps({"job": a.job, "state": meta.get("state"),
                               "note": "worker is already terminal"}, ensure_ascii=False))
             return 0
         if worker_active:
+            control = worker_control_process(d, meta)
             try:
-                check_worker_identity(meta)
+                check_worker_identity(control)
             except RuntimeError as error:
                 die(str(error))
         meta.update(state="canceled", outcome="canceled", settled=now())
         save_meta(d, meta)
         if worker_active:
-            stop_worker(meta)
+            stop_worker(control)
         registry(h, "cancel", meta)
         emit_notice(h, d, meta, _locked=True)
     print(json.dumps({"job": a.job, "state": "canceled"}, ensure_ascii=False))
@@ -3235,26 +3668,21 @@ def _read_new_events(path: Path, off: int, buf: bytes):
 
 
 def reap_job(h: Path, d: Path, reason: str = "worker process is gone") -> dict | None:
-    """收尾孤儿 job：state=running 但 worker 进程已死。"""
-    m = load_meta(d)
-    if m.get("state") != "running":
+    meta = load_meta(d)
+    status = worker_status(h, d, meta)
+    if status["state"] != "ready_commit":
         return None
-    if any(job_alive(m.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")):
-        return None
-    rec = round_rec(m, len(m.get("rounds") or []) or 1)
-    phase, last = last_round_activity(d)
-    m.update(state="settled", outcome="stalled", settled=now())
-    m["result"] = {"chars": 0, "preview": f"reaped: {reason}（最后停在 {phase} / {brief(last, 160)}）",
-                   "file": None}
-    rec.update(outcome="stalled", ended=now(), error=f"reaped: {reason}")
-    save_meta(d, m)
-    registry(h, "reaped", m, reason=reason, phase=phase)
-    emit_notice(h, d, m)
-    return {"job": m["job"], "outcome": "stalled", "phase": phase, "last": brief(last, 120)}
+    result = recover_worker(h, d, apply=True)
+    if result.get("recovered"):
+        current = load_meta(d)
+        if not current.get("quality_uncertain") and not current.get("verification_pending") and not current.get("review_pending"):
+            emit_notice(h, d, current)
+        return {"job": current["job"], "outcome": current.get("outcome"), "phase": "worker_recovered", "recovery": result["recovered"]}
+    return None
 
 
 def cmd_reap(a) -> int:
-    """手动收尾所有「进程已死但状态还是 running」的 job（patrol 也会自动做）。"""
+    """按已观察退出事实对账；证据缺失不猜测 stalled，也不重派。"""
     h = home(a)
     out = []
     for d in (h / "jobs").iterdir():
@@ -3635,6 +4063,22 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
         try:
             m = load_meta(d)
         except SystemExit:
+            continue
+        worker = worker_status(h, d, m)
+        if worker["state"] == "ready_commit":
+            recovered = recover_worker(h, d, apply=True)
+            if recovered.get("recovered"):
+                m = load_meta(d)
+                rows.append({"ts": now(), "job": m["job"], "phase": "worker_recovered", "active": False, "recovery": recovered["recovered"]})
+                if not m.get("quality_uncertain") and not m.get("verification_pending") and not m.get("review_pending"):
+                    emit_notice(h, d, m)
+        elif worker["state"] in ("orphan_active", "unknown", "interrupted"):
+            identity = [m["job"], "worker", worker["round"]]
+            put_notice(h, {"id": hashlib.sha256(canonical(identity).encode()).hexdigest()[:24], "ts": now(),
+                           "kind": "worker_interrupted", "job": m["job"], "owner": m.get("owner"), "round": worker["round"],
+                           "state": "worker_uncertain", "outcome": "unknown", "verdict": "unknown", "job_dir": str(d),
+                           "template": {"followup": f"[worker {m['job']}] worker 观察需要核对，先运行 sw recover {m['job']}，不要重复派发。"}})
+            rows.append({"ts": now(), "job": m["job"], "phase": "worker_uncertain", "active": worker["state"] != "interrupted", "reason": worker.get("reason")})
             continue
         if m.get("verification_pid") or m.get("review_pending"):
             checks = [quality_status(h, d, m, kind) for kind in ("verify", "review")]
@@ -5125,7 +5569,7 @@ def cmd_prune(a) -> int:
             with notice_store(h) as db:
                 if db.execute("SELECT 1 FROM notices WHERE job=? AND read=0 LIMIT 1", (meta.get("job"),)).fetchone():
                     continue
-            if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or meta.get("quality_uncertain") or meta.get("verification_pending") or \
+            if meta.get("state") not in ("settled", "verified", "canceled") or meta.get("pinned") or meta.get("quality_uncertain") or meta.get("worker_pending") or worker_process_busy(d, meta) or meta.get("verification_pending") or \
                     meta.get("verification_pid") or meta.get("review_pending") or (meta.get("queue") or {}).get("admission") == "uncertain" or any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid")) or queue_action_alive(d, meta) or unread.get(meta.get("job")) or meta.get("job") in referenced:
                 continue
             if meta.get("rounds") and any(link["state"] not in ("complete", "failed") for link in observe_links(h, d, meta)):
@@ -5484,7 +5928,13 @@ def queue_action_alive(d: Path, meta: dict) -> bool:
 def queue_state(h: Path, meta: dict, records: dict) -> tuple[str, str]:
     queue = meta["queue"]
     if meta.get("quality_uncertain"):
-        return "uncertain", "completion outcome is unknown; rerun gate/review explicitly or acknowledge business retry"
+        return "uncertain", "worker/completion outcome is unknown; inspect recovery before retrying"
+    if meta.get("worker_pending"):
+        status = worker_status(h, h / "jobs" / meta["job"], meta)
+        if status["state"] not in ("none", "active"):
+            return "uncertain", "worker observer needs reconciliation: " + str(status.get("reason"))
+    if meta.get("state") not in ("running", "queued") and worker_process_busy(h / "jobs" / meta["job"], meta):
+        return "uncertain", "worker process group may still be active"
     if not meta.get("verification_pid") and not meta.get("review_pending") and queue_action_alive(h / "jobs" / meta["job"], meta):
         return "uncertain", "a completion process/group may still be alive; inspect recovery before retrying"
     if meta.get("verification_pid") and not job_alive(meta["verification_pid"]):
@@ -5561,6 +6011,7 @@ def queue_requeue(h: Path, d: Path, meta: dict, message=None, session_id=None) -
         meta["session_id"] = session_id
     meta.pop("quality_uncertain", None)
     meta.pop("verification_pending", None)
+    meta.pop("worker_pending", None)
     meta["queue"]["admission"] = "pending"
     meta["queue"]["sequence"] = queue_sequence(queue_dir(h))
     save_meta(d, meta)
@@ -5592,6 +6043,8 @@ def queue_retry(h: Path, job: str, message=None, ack_uncertain=False, session_id
             die("an integrated delivery requires a new task; recover/undo uncertain integration first")
         if any(job_alive(meta.get(key)) for key in ("pid", "watcher_pid", "launcher_pid", "verification_pid")):
             die("worker or watcher may still be active; inspect it before retrying")
+        if meta.get("worker_pending") or worker_process_busy(d, meta):
+            die("worker observation is active or uncertain; inspect sw recover before retrying")
         if queue_action_alive(d, meta):
             die("a recorded gate/review process may still be active; stop it before retrying")
         protect_linked_retry(h, d, meta, ack_uncertain)
@@ -6430,6 +6883,8 @@ def main(argv: list[str]) -> int:
 
     sp = add("_exec", cmd_exec, "(内部) 先记录身份再执行命令")
     sp.add_argument("--logs", required=True)
+    sp.add_argument("--observe", action="store_true")
+    sp.add_argument("--inner", action="store_true")
 
     sp = add("_run", cmd__run, "(内部) 启动器：跑一轮 headless")
     sp.add_argument("--job", required=True)
@@ -6493,7 +6948,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("message")
     sp.add_argument("--session-id", default=None)
 
-    sp = add("recover", cmd_recover, "检查验收/审查中断；只恢复凭据，不运行任务")
+    sp = add("recover", cmd_recover, "核对 worker/验收/审查中断；只恢复事实与凭据，不运行任务")
     sp.add_argument("job")
     sp.add_argument("--apply", action="store_true")
     sp.add_argument("--ack-uncertain", action="store_true")
@@ -6614,7 +7069,7 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--interval", type=float, default=None)
     sp.add_argument("--instance", default=None, help="仅操作指定守护进程实例")
 
-    sp = add("reap", cmd_reap, "收尾「进程已死但状态还在 running」的 job")
+    sp = add("reap", cmd_reap, "按已观察退出事实恢复 worker，不猜测 stalled 或重派")
     sp.add_argument("--reason", default="manual reap")
 
     sp = add("patrol", cmd_patrol, "定时巡检守护：start/stop/status/tick（dispatch 会自动拉起）")

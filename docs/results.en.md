@@ -35,6 +35,8 @@ Workers receive `SW_JOB_ID`, `SW_ROUND`, `SW_HOME` and `SW_REPORT_FILE`. Optiona
 
 The `quality` field identifies the round's independent attempt directory and, for the current round, pending intents and uncertain outcomes. Repeating verification preserves previous raw logs under `r<N>/quality/`. Inspect interruptions with `sw recover JOB`; see the [recovery guide](quality-recovery.en.md).
 
+New workers retain an independent exit observer. After supervisor loss, result get can still read its validated native exit: `observed_by=worker_exit_witness`, with native `engine_pid` separate from the group owner. Wrapper exits are separate; missing-engine startup uses `native_started=false` and null native exit.
+
 ## External jobs
 
 Training, export or batch work may outlive the worker. Attachment observes execution-side evidence without adopting, restarting or signaling the external process. Save as `link.json`:

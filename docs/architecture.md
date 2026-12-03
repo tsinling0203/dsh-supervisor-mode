@@ -12,7 +12,7 @@
 
 - 事件反馈沿 worker → sw 执行器 → registry → `sw agent` 流动，完成与审查结果写入通知。由 DSH 后台 job 托管的 `sw run` 完成后，DSH 会通知主会话。
 - 错误反馈包括执行失败、超时、gate 失败与可选审查 FAIL。`sw agent` 按 pipeline 配置和轮次上限调用 `sw continue`，将修正要求送回 worker，执行后再次验收。
-- 定时查看由 `sw patrol` 默认每 120 秒检查任务进度、事件更新时间与进程是否存活。进程退出时 reap，停滞时写告警，结果返回任务记录与通知文件。
+- 定时查看由 `sw patrol` 默认每 120 秒检查任务进度、事件更新时间与进程是否存活。退出有事实时对账恢复，证据不足写检查告警；不把失联猜成 stalled，也不重复派发。
 - 主会话通过 `sw inbox` 读取通知，使用 `sw brief` / `sw status` 查看当前状态。detached 任务配合后台 `sw wait` 等待终态，由该 DSH 后台 job 发出完成通知。
 - 面板通过 `sw serve` 读取记录，展开时每 2 秒刷新，收起时每 5 秒刷新。面板请求还会触发 `patrol` / `agent` 保活。
 
@@ -62,7 +62,7 @@ sequenceDiagram
 | `sw plan --bg` | CLI | 默认 dsh 只读规划 → `plans/<ts>-plan.md` | 动工前 |
 | `sw continue` | CLI | 用 worker 自己的 session/thread 续跑（修复而非重做） | gate/review fail |
 | `sw agent` | 常驻 | 事件消费者：幂等处理 settle/review/stalled | registry 增量 |
-| `sw patrol` | 常驻 | 对账兜底：进程死了 reap、10 分钟无事件告警、空闲 1h 自退 | 每 120s |
+| `sw patrol` | 常驻 | 对账已观察退出；失联检查告警、10 分钟无事件告警、空闲 1h 自退 | 每 120s |
 | `sw serve` | 常驻 | 面板数据源 + HTML 看板 + **保活 patrol/agent** | 面板轮询 |
 
 ## 3. 一次任务的路径
@@ -93,6 +93,7 @@ sequenceDiagram
 │   ├── task.md           任务书原文        verify.txt   gate
 │   ├── overlay.yml       按 provider 自动生成的 worker overlay
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
+│   │   ├── worker-intent.json / process.json / engine.json / observed-exit.json  独立观察身份与真实退出
 │   │   └── quality/      各次 baseline / verify / integration / review 意图、原始输出、退出事实与结论
 │   ├── verdict.json      gate 证据（cmd/exit/stdout/stderr 尾部/产物命中）
 │   └── review.md         审查结论
@@ -109,7 +110,7 @@ sequenceDiagram
 面板轮询 /overview.json ──► keepalive（60s 节流）
                               ├─ ensure_patrol → 核实退出才拉起；未知阻断
                               └─ ensure_agent  → 核实退出才拉起；旧版本显式 restart
-patrol ──► 进程死 → reap（settle/stalled）→ 通知
+patrol ──► 已观察退出 → 恢复事实；失联未知 → 保留占位与检查通知
 agent  ──► settle →（gate fail）continue 一次
         ──► settle →（review fail）continue 一次
         ──► codex 额度耗尽 → 自动换 qwen 额度重派

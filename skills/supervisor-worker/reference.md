@@ -31,7 +31,7 @@ sw dispatch "<task>" [--cwd DIR] [--owner ID] [--target SESSION] [--job ID]
 | `sw ps [--state running] [--json]` | 全局一行视图：所有 job 的 state/phase/最近动作 |
 | `sw progress <job> [-n 20]` | patrol 的进度采样历史（看匀速还是卡住） |
 | `sw patrol start\|restart\|stop\|status\|tick` | 定时巡检守护：120s 采样、10min 无事件告警、1h 连续空闲自退 |
-| `sw recover <job> [--apply] [--ack-uncertain]` | 检查验收 / 审查中断，只补交完整当前凭据；存活子进程或身份未知时阻断 |
+| `sw recover <job> [--apply] [--ack-uncertain]` | 检查 worker / 验收 / 审查中断，恢复已观察退出、原 session 和当前凭据；存活进程或身份未知时阻断 |
 | `sw plan "<目标>" [--cwd] [--agent codex\|claude\|dsh] [--model]` | 只读规划：产出 `plans/<ts>-plan.md`（30s–3min，**必须后台跑**） |
 | `sw review <job> [--agent codex\|claude\|dsh] [--prompt]` | 只读审查：`jobs/<job>/review.md` + `VERDICT: PASS/FAIL`（30s–2min） |
 | `sw brief <job> [--json]` | **一行进度**（state、耗时、阶段、最近动作、verify），<1 秒，主会话随时可用 |
@@ -81,6 +81,8 @@ sw patrol start --interval 120 --stall 600    # 默认：2 分钟 / 10 分钟
 面板保活错误见 `serve.keepalive.json`。`dispatch` 返回 `patrol_error` 时 worker 已启动：跟踪原 job 并处理巡检故障，不重复派发。插件停用只关闭自身 HTTP 服务，独立 agent / patrol 和 worker 继续运行。
 
 每次 gate / 审查原始输出保存在 `jobs/<job>/r<N>/quality/<kind>-<ID>/`，根目录和各轮结论仅指向最新执行。操作中断先 `sw recover <job>`：完整凭据仍对应当前文件时 `--apply` 补交；确认原进程 / 进程组已退出后，`--ack-uncertain` 只记录 unknown，不代表 PASS。再显式 `verify` 或 `review --bg` 完成同一交付，不增加 worker 轮次。`applied` 是实际恢复是否发生，`actions[].recovered` 给动作；巡检的 `quality_interrupted` 本地通知需要检查，不能据此重派。
+
+worker 从启动时有独立退出观察器。外层 CLI 消失先查 `recover` 的 `kind=worker`：`orphan_active` 等待原 worker，不重新派发；`ready_commit` 可恢复真实退出、最终答复和 session，再只补 gate。观察器也丢失时，DONE / PASS 文本不是退出证明；必须在进程确认结束后记录 unknown，业务续跑仍需显式确认。`worker_interrupted` 是本地检查告警，不是重试指令；取消仍以原进程组身份核验为准。
 
 判卡阈值不要压到 5 分钟以内：实测单步可到 116 秒，`npm install`/构建/截图这类单条命令常跑 3–5 分钟，
 阈值太紧会把正常长命令误报成 stalled。采样间隔越长，`progress.jsonl` 行数与磁盘写越少，告警发现延迟最多一个间隔。

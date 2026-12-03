@@ -12,7 +12,7 @@
 
 - Events flow from worker → sw executor → registry → `sw agent`. Completion and review results are saved as notices. DSH notifies the main session when a background job running `sw run` finishes.
 - Error feedback includes execution failures, timeouts, failed gates, and optional review failures. `sw agent` calls `sw continue` according to pipeline rules and round limits, sending corrections back to the worker for another execution and verification round.
-- Periodic checks run through `sw patrol`, every 120 seconds by default. Patrol checks progress, event age, and process liveness, reaps exited processes, and writes stall alerts back to task records and notices.
+- Periodic patrol checks progress, event age and liveness every 120 seconds by default. It reconciles observed exits and alerts on missing evidence without guessing stalled or redispatching work.
 - The main session reads notices through `sw inbox` and checks status with `sw brief` / `sw status`. Detached tasks use a background `sw wait` to wait for a terminal state, with completion reported by that DSH background job.
 - The panel reads records through `sw serve`, refreshing every 2 seconds when open and every 5 seconds when closed. Panel requests also trigger keepalive for `patrol` and `agent`.
 
@@ -79,6 +79,7 @@ sequenceDiagram
 │   ├── task.md           task text            verify.txt  gate
 │   ├── overlay.yml       generated per provider/model
 │   ├── r1/ r2/ …         events.jsonl · mirror.log · result.md · execution.json · report.json · links.json · verdict.json · review.json
+│   │   ├── worker-intent.json / process.json / engine.json / observed-exit.json  independent observation and native exits
 │   │   └── quality/      independent baseline / verification / origin / review intents, raw logs and observed conclusions
 │   ├── verdict.json      gate evidence
 │   └── review.md         review verdict
@@ -94,7 +95,7 @@ sequenceDiagram
 ```
 panel polling ─► keepalive (60s) ─┬─► ensure_patrol
                                   └─► ensure_agent
-patrol ─► dead process → reap → notice
+patrol ─► observed exit → restore facts; unknown loss → retain reservation and alert
 agent  ─► gate fail   → continue once
        ─► review fail → continue once
        ─► codex quota exhausted → re-dispatch on qwen

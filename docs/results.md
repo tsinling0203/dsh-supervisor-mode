@@ -37,9 +37,12 @@ Worker 子进程获得 `SW_JOB_ID`、`SW_ROUND`、`SW_HOME` 和 `SW_REPORT_FILE`
 
 - `report`：原始报告及来源 worker_file / cli、提交时间、摘要哈希。
 - `execution`：supervisor 的进程启动标识、真实 exit、引擎、cwd、超时与运行结果。进程还在运行时 exit 为 null；未记录退出事实时不能推断成功。旧记录标为 legacy_round 或 missing。
+
 - `verification` / `review`：本轮最近一次 gate / 审查凭据；历史轮保留自己的副本。
 - `quality`：本轮独立执行目录；当前轮还包含待恢复意图与未知结果。每次原始日志和结论保留在 `r<N>/quality/`，重复验收不会覆盖；中断用 `sw recover JOB` 诊断，见[恢复指南](quality-recovery.md)。
 - `jobs`：本轮关联长作业的当前只读观察。`status` 只附当前报告的紧凑摘要，完整内容按轮读取。
+
+新 worker 从启动时有独立退出观察器；外层监督进程退出后，`result get` 仍可读取其已验证的原生退出记录。`observed_by=worker_exit_witness` 标明来源，`engine_pid` 与进程组所有者 PID 分开，包装层退出不是原生退出。启动失败的 `native_started=false` / exit=null 与真实执行失败分开保存。
 
 ## 关联外部长作业
 

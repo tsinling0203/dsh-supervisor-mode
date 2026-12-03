@@ -115,7 +115,7 @@ Workers may write `SW_REPORT_FILE` for automatic ingestion. Required unresolved 
 |---|---|
 | `sw verify <job> [--cmd] [--expect]` | re-run gate → `verdict.json`, exit 0 on pass |
 | `sw verify <job> --check` | compare the last passing workspace/artifact fingerprint without running the gate; exit 1 if stale |
-| `sw recover <job> [--apply] [--ack-uncertain]` | diagnose interrupted completion, commit current observed receipts or acknowledge unknown outcome; no execution; [guide](quality-recovery.en.md) |
+| `sw recover <job> [--apply] [--ack-uncertain]` | reconcile worker/completion interruption, observed exit/session and current receipts, or acknowledge unknown; no execution; [guide](quality-recovery.en.md) |
 | `sw verify <job> --allow-test-changes` | re-run the gate and explicitly accept this run's test audit warnings, recorded in `verdict.json` |
 | `sw continue <job> "<diff>"` | resume worker session/thread, re-run gate after |
 | `sw review <job> [--bg]` | read-only review (default dsh) → `review.md` + `VERDICT` |
