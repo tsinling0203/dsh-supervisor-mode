@@ -118,7 +118,7 @@ Workers may write `SW_REPORT_FILE` for automatic ingestion. Required unresolved 
 |---|---|
 | `sw verify <job> [--cmd] [--expect]` | re-run gate → `verdict.json`, exit 0 on pass |
 | `sw verify <job> --check` | compare the last passing workspace/artifact fingerprint without running the gate; exit 1 if stale |
-| `sw recover <job> [--apply] [--ack-uncertain]` | reconcile worker/completion interruption, observed exit/session and current receipts, or acknowledge unknown; no execution; [guide](quality-recovery.en.md) |
+| `sw recover <job> [--apply] [--ack-uncertain]` | reconcile worker/completion interruption, observed exit/session and current receipts, or acknowledge unknown; an orphaned continue round past its lease settles as settled/unknown with `exit=null`; no execution; [guide](quality-recovery.en.md) |
 | `sw verify <job> --allow-test-changes` | re-run the gate and explicitly accept this run's test audit warnings, recorded in `verdict.json` |
 | `sw continue <job> "<diff>"` | resume worker session/thread, re-run gate after |
 | `sw review <job> [--bg]` | read-only review (default dsh) → `review.md` + `VERDICT` |
@@ -253,7 +253,7 @@ Precedence: **per-call flags > `worker.<engine>.*` > `worker.*` > preset default
 |---|---|
 | `sw serve [--port 8766] [--no-keepalive]` | returns after verified readiness; health is read-only, other reads keep patrol/agent alive by default |
 | `sw serve --stop [--instance ID]` | verifies ownership, PID start and health before signaling; [lifecycle](host-lifecycle.en.md) |
-| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | reconciliation, stall alerts and elapsed idle-hour exit; explicit restart for old code |
+| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | reconciliation, stall alerts, orphaned continue rounds settled as unknown after the `patrol.stall` lease, and elapsed idle-hour exit; explicit restart for old code |
 | `sw agent start\|restart\|stop\|status\|tick [--instance ID]` | event consumer; verified instance/start/health before stop; restart preserves cursor |
 
 Status includes actual `record.options`, `version_current` and uncertainty `reason`. Keepalive does not replace old code; outcomes live in `serve.keepalive.json`. See [ownership and upgrades](host-lifecycle.en.md).

@@ -90,3 +90,9 @@ sw logs read --file jobs/JOB/r1/events.jsonl --cursor 0
 支持各轮 `events.jsonl`、`stderr.log`、`mirror.log`，以及 `quality/baseline-*`、`verify-*`、`review-*`、`integration-*` 下的 `stdout.log`、`stderr.log`、`events.jsonl`。不会自动轮转执行日志。压缩前核验对应启动记录、监督进程、原生进程与进程组均已结束，并检查当前用户可见的文件写句柄；Linux 使用 `/proc`，其他系统需要 `lsof`。仍活跃、身份未知、缺少完整启动记录或无法检查句柄时拒绝压缩，旧版无追踪记录不能强制绕过。
 
 压缩保留完整逻辑字节、SHA-256 凭据、原始修改时间、实际退出码和轮次元数据。`sw log`、结果证据和工作台通过分段视图读取；直接读取原路径只能看到尾部，应使用 `logs read` 导出完整内容。继续任务创建新轮次，不覆盖旧日志；分段损坏时证据检查保留真实退出事实，但不再把结果判为成功。
+
+## 孤儿 continue 轮的历史
+
+`continue` 在启动新监督进程前会清空上一轮的 `pid` / `watcher_pid` / `launcher_pid` 等身份。若整个监督进程组随即被 OS 杀掉，轮次可能永远没有 settle 记录，旧任务会一直显示 `running`，也会被 `prune` 的 in-flight 保护挡住。现在 `patrol` / `recover` 在超过可配置的 `patrol.stall` 租约后，仅对 `kind=continue`、不处于 queue `pending` / `held`，且“当前轮仍无 `exit`，全部 PID 身份、`meta.pgid` 与 process/engine 记录的进程组均缺失或已退出”的孤儿轮次落定 `settled` / `unknown`：轮次 `exit` 保持 `null`，只记录明确的 `error`、`orphan-round.json`、一次 registry settle 和一次通知，不新增模型轮次，也不重跑业务。
+
+该判定在任务锁内复核，因此重复巡检 / 恢复和并发恢复都只发布一次；真实退出、`orphan_active`、存活且启动标识匹配的进程、同组存活后代、queue `pending` / `held` 的等待轮次、正在跑的 gate / 审查以及无法确认启动标识的复用 PID / 进程组都不会被改判。落定后终态与普通中断恢复一样进入受保护的历史清理路径：确认通知后可 `prune`，旧轮次事件、失败门结果与 `error` 原文仍保留，不会因为补写 unknown 而删除原始执行证据。

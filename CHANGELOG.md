@@ -1,6 +1,13 @@
 # Changelog
 
+## Unreleased — 2026-12-09
+
+- `sw continue` 新增 `--follow` / `--timeout`：默认行为不变（spawn 后立即返回，供面板与 hooks 调用），显式加 `--follow` 时阻塞到本轮 settle / verify 再返回。原因：`continue` 的调用方多为主会话的后台 bash job，进程立即退出后主会话收不到完成通知，通知只落在 `sw inbox` 里静默堆积；`--follow` 让后台 job 保持存活，恢复执行侧与监督会话之间的完成唤醒链路。queued 输出同时新增 `wake` 与 `hint` 提示。
+- 新增离线回归 `test_cli_continue_follow_blocks_until_settle`，断言 `--follow` 返回时任务已 `verified` 且轮次为 2。
+
 ## Unreleased — 2026-12-03
+
+- 修复 `continue` 轮监督进程组消失后任务永久卡在 `running`：`patrol` / `recover --apply` 在 `patrol.stall` 租约后，仅对 `kind=continue`、不处于 queue `pending` / `held`、当前轮无真实退出且 `pid` / `watcher_pid` / `launcher_pid`、`meta.pgid` 与轮次内 `process.json` / `engine.json` 的进程身份及进程组全部缺失或已退出的孤儿轮次确定性落定 `settled` / `unknown`，轮次 `exit` 保持 `null` 并记录明确 `error`、registry settle 与通知；锁内复核保证重复 / 并发恢复只发布一次，`orphan_active`、PID 复用、存活身份或进程组、已有真实退出及进行中的 gate / 审查均不改判，落定后可正常 `prune`。
 
 - Workers 当前轮次支持取消、文本续跑、后台复验 / 审查及按展示 ID 确认通知；独立认证操作 RPC 复用不可变 CLI 与现有调度 / 验收门，状态凭据在修改锁内复核。请求先持久化，同 ID 不重复执行；历史只读、未知结果不自动重试。
 

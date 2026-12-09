@@ -140,9 +140,10 @@ Worker 可选写 `SW_REPORT_FILE` 自动收录。所需长作业未 complete 时
 |---|---|
 | `sw verify <job> [--cmd "<gate>"] [--expect <glob>]` | 复跑 gate，写 `verdict.json`；pass → exit 0 |
 | `sw verify <job> --check` | 不执行 gate，只检查上次通过验收时记录的工作目录与产物指纹；失效 → exit 1 |
-| `sw recover <job> [--apply] [--ack-uncertain]` | 核对 worker / 验收 / 审查中断；恢复实际退出、原会话和完整当前凭据，或确认 unknown，不运行任务；[恢复指南](quality-recovery.md) |
+| `sw recover <job> [--apply] [--ack-uncertain]` | 核对 worker / 验收 / 审查中断；恢复实际退出、原会话和完整当前凭据，或确认 unknown；超过租约的孤儿 continue 轮落定 settled / unknown 且 exit 保持 null，不运行任务；[恢复指南](quality-recovery.md) |
 | `sw verify <job> --allow-test-changes` | 复跑 gate，并明确认可本次测试审计告警；认可记录写入 `verdict.json` |
-| `sw continue <job> "<差异>"` | 用 worker 自己的 session/thread 续跑；settled 后自动重跑 gate |
+| `sw continue <job> "<差异>"` | 用 worker 自己的 session/thread 续跑；settled 后自动重跑 gate。默认 spawn 后立即返回 |
+| `sw continue <job> "<差异>" --follow [--timeout 秒]` | 阻塞到本轮 settle/verify 再返回；放进后台 bash job 时主会话才能收到完成通知 |
 | `sw review <job> [--agent codex\|claude\|dsh] [--bg]` | 只读审查 → `jobs/<job>/review.md` + `VERDICT: PASS/FAIL` |
 | `sw plan "<目标>" [--cwd] [--agent] [--bg] [--out]` | 只读规划 → `plans/<ts>-plan.md` |
 
@@ -294,7 +295,7 @@ sw run "<任务>" --effort high                               # 只调档位（d
 |---|---|
 | `sw serve [--port 8766] [--no-keepalive]` | 核实就绪后返回；`/health.json` 只读，其他读请求默认保活 patrol/agent |
 | `sw serve --stop [--instance ID]` | 核对归属、PID 启动标识与健康响应后停止；[生命周期说明](host-lifecycle.md) |
-| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | 对账、停滞告警、连续空闲 1h 自退；已验证的旧版本须显式 restart |
+| `sw patrol start\|restart\|stop\|status\|tick [--instance ID]` | 对账、停滞告警、超过 `patrol.stall` 租约的孤儿 continue 轮落定 unknown、连续空闲 1h 自退；已验证的旧版本须显式 restart |
 | `sw agent start\|restart\|stop\|status\|tick [--instance ID]` | 事件消费与可选续跑；停止核对实例 / 启动标识 / 存活响应，restart 保留游标 |
 
 `status` 包含实际 `record.options`、`version_current` 与不确定性 `reason`。自动保活不替换旧版本，结果见 `serve.keepalive.json`；详细[归属与升级语义](host-lifecycle.md)。

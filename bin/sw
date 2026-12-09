@@ -38,6 +38,7 @@ import socket
 import sqlite3
 import shlex
 import stat
+import zlib
 import statistics
 import subprocess
 import sys
@@ -2425,7 +2426,7 @@ def cmd_recover(a) -> int:
     result = recover_quality(h, d, a.apply, a.ack_uncertain)
     result["actions"].append(worker)
     result["applied"] = result["applied"] or bool(worker.get("recovered"))
-    if worker.get("recovered") and not result.get("notification_delivered"):
+    if worker.get("recovered") and not result.get("notification_delivered") and not worker.get("notification_delivered"):
         meta = load_meta(d)
         if not meta.get("quality_uncertain") and not meta.get("verification_pending") and not meta.get("review_pending"):
             try:
@@ -2438,7 +2439,7 @@ def cmd_recover(a) -> int:
         worker["observation"] = {"execution": observation["execution"], "summary":
                                  {"chars": len(summary["text"]), "preview": brief(summary["text"], 1200), "session": summary.get("session"), "error": summary.get("error")} if summary else None}
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 3 if any((row["state"] in ("unknown", "orphan_active", "interrupted") or (a.apply and row["state"] == "active")) and not row.get("recovered") for row in result["actions"]) else 0
+    return 3 if any((row["state"] in ("unknown", "orphan_active", "orphan_round", "interrupted") or (a.apply and row["state"] == "active")) and not row.get("recovered") for row in result["actions"]) else 0
 
 
 def worker_status(h: Path, d: Path, meta: dict) -> dict:
@@ -2482,6 +2483,11 @@ def worker_status(h: Path, d: Path, meta: dict) -> dict:
         pre_exec = bool(intent and ((process.get("state") == "starting" and not process.get("pid")) or
                                    (engine.get("state") == "starting" and not engine.get("pid") and identity_state(process.get("pid"), process.get("process_started")) == "gone")))
         if not pre_exec:
+            meta_group = process_group_state(meta.get("pgid"))
+            if meta_group in ("active", "unknown"):
+                result.update(state="orphan_active" if meta_group == "active" else "unknown",
+                              reason="worker process group is still live or its identity is unconfirmed")
+                return result
             candidates = [process, engine] if process else [{"pid": meta.get("pid"), "pgid": meta.get("pgid"), "process_started": meta.get("process_started")}]
             for candidate in candidates:
                 if not candidate:
@@ -2520,12 +2526,274 @@ def worker_status(h: Path, d: Path, meta: dict) -> dict:
     return result
 
 
+ORPHAN_WORKER_ERROR = "supervisor lost before the round finished"
+ORPHAN_IDENTITY_FIELDS = (("pid", "process_started"),
+                          ("watcher_pid", "watcher_started"),
+                          ("launcher_pid", "launcher_started"))
+
+
+def orphan_lease(h: Path) -> int:
+    """Reuse the configurable patrol stall window as the orphan-round lease."""
+    return patrol_defaults(h)[1]
+
+
+def _orphan_timestamp(value) -> float | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _orphan_identity_state(pid, expected) -> str:
+    """Classify one recorded identity without turning PID reuse into death."""
+    if pid is None or pid == "":
+        return "absent"
+    if type(pid) is not int or pid <= 0:
+        return "unknown"
+    try:
+        alive = service_alive(pid)
+    except (OSError, ValueError):
+        return "unknown"
+    if not alive:
+        return "gone"
+    actual = process_started(pid)
+    if not expected or not actual:
+        return "unknown"
+    return "active" if actual == expected else "unknown"
+
+
+def process_group_state(pgid) -> str:
+    """Read-only process-group liveness; permission failure stays unconfirmed."""
+    if pgid is None or pgid == "":
+        return "absent"
+    if type(pgid) is not int or pgid <= 0:
+        return "unknown"
+    if os.name == "nt":
+        return "unknown"
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except (PermissionError, OSError):
+        return "unknown"
+    return "active"
+
+
+def _orphan_process_state(process) -> str:
+    if not isinstance(process, dict):
+        return "unknown"
+    pid = process.get("pid")
+    if pid is None or pid == "":
+        group = process_group_state(process.get("pgid"))
+        if group in ("active", "unknown"):
+            return group
+        return "gone" if process.get("state") in ("exited", "not_started") else "unknown"
+    state = _orphan_identity_state(pid, process.get("process_started"))
+    if state in ("active", "unknown"):
+        return state
+    group = process_group_state(process.get("pgid"))
+    if group in ("active", "unknown"):
+        return group
+    return state
+
+
+def _orphan_has_exit(rd: Path) -> bool:
+    for name in ("observed-exit.json", "execution.json", "process.json", "engine.json"):
+        value = load_json(rd / name)
+        if isinstance(value, dict) and value.get("state") == "exited" and type(value.get("exit")) is int:
+            return True
+    return False
+
+
+def _orphan_last_activity(d: Path, meta: dict, rec: dict) -> float:
+    values = [_events_mtime(d)]
+    try:
+        values.append((d / "meta.json").stat().st_mtime)
+    except OSError:
+        pass
+    for value in (meta.get("updated"), meta.get("started"), rec.get("started")):
+        stamp = _orphan_timestamp(value)
+        if stamp is not None:
+            values.append(stamp)
+    return max(values)
+
+
+def orphan_round_status(h: Path, d: Path, meta: dict, stall: int | None = None) -> dict | None:
+    """Deterministically identify a lost continue round after its lease expires.
+
+    The round is orphaned only when it is a lost ``continue`` round, is not
+    waiting for queue admission, and every supervisor/process-group identity is
+    absent or dead. A live matching PID or process group is never touched; a
+    reused PID or missing start identity stays ``unknown`` and is never borrowed
+    as either liveness or death.
+    """
+    if meta.get("state") not in ("queued", "running"):
+        return None
+    rounds = meta.get("rounds") or []
+    if not rounds:
+        return None
+    rec = rounds[-1]
+    if rec.get("kind") != "continue" or rec.get("exit") is not None:
+        return None
+    if (meta.get("queue") or {}).get("admission") in ("pending", "held"):
+        return None
+    if (meta.get("verification_pid") or meta.get("verification_pending")
+            or meta.get("review_pending") or meta.get("quality_uncertain")):
+        return None
+    n = rec.get("n")
+    if type(n) is not int or n < 1:
+        return None
+    rd = d / f"r{n}"
+    if _orphan_has_exit(rd):
+        return None
+    identities = {}
+    unknown = []
+    groups = {"meta": process_group_state(meta.get("pgid"))}
+    if groups["meta"] == "active":
+        return None
+    if groups["meta"] == "unknown":
+        unknown.append("pgid")
+    for pid_key, started_key in ORPHAN_IDENTITY_FIELDS:
+        state = _orphan_identity_state(meta.get(pid_key), meta.get(started_key))
+        identities[pid_key] = state
+        if state == "active":
+            return None
+        if state == "unknown":
+            unknown.append(pid_key)
+    processes = {}
+    for name in ("process.json", "engine.json"):
+        path = rd / name
+        if not path.exists():
+            continue
+        process = load_json(path)
+        state = _orphan_process_state(process)
+        processes[name] = state
+        groups[name] = process_group_state(process.get("pgid")) if isinstance(process, dict) else "unknown"
+        if state == "active":
+            return None
+        if state == "unknown":
+            unknown.append(name)
+    supervision_path = rd / "supervision.json"
+    supervision = load_json(supervision_path) if supervision_path.exists() else None
+    if supervision_path.exists() and not isinstance(supervision, dict):
+        processes["supervision.json"] = "unknown"
+        unknown.append("supervision.json")
+    elif isinstance(supervision, dict) and supervision.get("state") != "released":
+        state = _orphan_identity_state(supervision.get("pid"), supervision.get("process_started"))
+        processes["supervision.json"] = state
+        if state == "active":
+            return None
+        if state == "unknown":
+            unknown.append("supervision.json")
+    if unknown:
+        return {"kind": "worker", "round": n, "state": "orphan_unknown",
+                "reason": "worker identity is live or unconfirmed; refusing to adjudicate",
+                "identities": identities, "processes": processes, "groups": groups}
+    idle = int(max(0.0, time.time() - _orphan_last_activity(d, meta, rec)))
+    if stall is None:
+        stall = orphan_lease(h)
+    if idle <= int(stall):
+        return None
+    return {"kind": "worker", "round": n, "state": "orphan_round", "idle_s": idle,
+            "reason": "all recorded supervisor identities and process groups are absent or exited past the lease window",
+            "error": ORPHAN_WORKER_ERROR, "identities": identities, "processes": processes, "groups": groups}
+
+
+def _settle_orphan_locked(h: Path, d: Path, meta: dict, evidence: dict) -> dict | None:
+    """Publish one orphan-round settlement. The caller holds job.lock."""
+    if meta.get("state") not in ("queued", "running"):
+        return None
+    n = evidence["round"]
+    rounds = meta.get("rounds") or []
+    if n < 1 or n != len(rounds):
+        return None
+    rec = rounds[-1]
+    if rec.get("kind") != "continue" or rec.get("exit") is not None:
+        return None
+    if (meta.get("queue") or {}).get("admission") in ("pending", "held"):
+        return None
+    if worker_status(h, d, meta)["state"] == "orphan_active":
+        return None
+    ended = now()
+    rd = d / f"r{n}"
+    rec.update(exit=None, outcome="unknown", ended=ended, error=ORPHAN_WORKER_ERROR)
+    meta.update(state="settled", outcome="unknown", settled=ended,
+                watcher_pid=None, watcher_started=None, launcher_pid=None, launcher_started=None,
+                pid=None, pgid=None, process_started=None)
+    meta.pop("worker_pending", None)
+    meta.pop("verification_pid", None)
+    meta["confirmation"] = None
+    meta["orphan_round"] = {"round": n, "at": ended, "error": ORPHAN_WORKER_ERROR,
+                            "idle_s": evidence.get("idle_s"),
+                            "identities": evidence.get("identities"),
+                            "processes": evidence.get("processes"),
+                            "groups": evidence.get("groups")}
+    meta["worker_recovery"] = {"round": n, "at": ended, "state": "orphan_round_settled", "logs": str(rd)}
+    save_meta(d, meta)
+    try:
+        write_atomic(rd / "orphan-round.json", canonical({**meta["orphan_round"], "job": meta["job"]}))
+    except OSError:
+        pass
+    supervision = load_json(rd / "supervision.json")
+    if isinstance(supervision, dict) and supervision.get("state") != "released":
+        supervision.update(state="lost", ended=ended)
+        try:
+            write_atomic(rd / "supervision.json", canonical(supervision))
+        except OSError:
+            pass
+    registry(h, "settle", meta, round=n, exit=None, outcome="unknown",
+             reason="orphan_round", error=ORPHAN_WORKER_ERROR)
+    try:
+        delivered = emit_notice(h, d, meta, _locked=True)
+        error = None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        delivered, error = False, str(exc)
+    result = {"kind": "worker", "round": n, "state": "settled",
+              "recovered": "orphan_round_settled", "idle_s": evidence.get("idle_s"),
+              "reason": evidence.get("reason"), "notification_delivered": delivered}
+    if error:
+        result["notification_error"] = error
+    return result
+
+
+def settle_orphan_worker(h: Path, d: Path, stall: int | None = None) -> dict | None:
+    """Settle a lost round once, under the job lock, without launching a model round."""
+    if stall is None:
+        stall = orphan_lease(h)
+    with file_lock(d / "job.lock"):
+        meta = load_meta(d)
+        evidence = orphan_round_status(h, d, meta, stall)
+        if not evidence or evidence["state"] != "orphan_round":
+            return None
+        return _settle_orphan_locked(h, d, meta, evidence)
+
+
 def recover_worker(h: Path, d: Path, apply=False, acknowledge=False) -> dict:
     """Restore actual worker facts, never launch a replacement or run completion commands."""
     with file_lock(d / "job.lock"):
         meta = load_meta(d)
         status = worker_status(h, d, meta)
+        if status["state"] != "ready_commit":
+            if status["state"] == "orphan_active":
+                return status
+            orphan = orphan_round_status(h, d, meta, orphan_lease(h))
+            if orphan and orphan["state"] == "orphan_unknown":
+                # A reused PID or missing start identity is neither liveness nor death.
+                return {**status, "state": "unknown", "reason": orphan["reason"], "orphan": orphan}
+            if orphan and orphan["state"] == "orphan_round":
+                if not apply:
+                    return orphan
+                settled = _settle_orphan_locked(h, d, meta, orphan)
+                if settled:
+                    return settled
+                meta = load_meta(d)
+                status = worker_status(h, d, meta)
         if not apply or status["state"] not in ("ready_commit", "interrupted"):
+            return status
+        if (status["state"] == "interrupted" and status.get("phase") != "pre_exec"
+                and any(r.get("exit") is not None for r in (meta.get("rounds") or [])[-1:])):
+            status["reason"] = "round already has a recorded exit; recover observed evidence instead of overwriting it"
             return status
         if status["state"] == "interrupted" and not acknowledge:
             status["requires_acknowledgement"] = True
@@ -2763,28 +3031,79 @@ def put_notice(h: Path, row: dict, window=None) -> bool:
         return notice_insert(db, row)
 
 
+def notice_label(row) -> str:
+    return brief(str(row["owner"]) + "/" + str(row["id"]), 320)
+
+
+def notice_payload_damage(row, reason: str) -> ValueError:
+    return ValueError("notification payload unreadable or damaged for " + notice_label(row) + ": " + reason)
+
+
 def notice_payload(row) -> dict:
     text = row["payload"]
     if text is None and row["packed"] is not None:
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(row["packed"]), mode="rb") as stream:
                 raw = stream.read(NOTICE_MAX_BYTES + 1)
-            if len(raw) > NOTICE_MAX_BYTES:
-                raise ValueError("compressed notice exceeds size limit")
+        except (OSError, EOFError, UnicodeError, TypeError, ValueError, zlib.error) as error:
+            raise notice_payload_damage(row, "compressed content is damaged") from error
+        if len(raw) > NOTICE_MAX_BYTES:
+            raise notice_payload_damage(row, "compressed content exceeds size limit")
+        try:
             text = raw.decode("utf-8")
-        except (OSError, EOFError, UnicodeError) as error:
-            raise ValueError("compressed notification is damaged") from error
+        except UnicodeError as error:
+            raise notice_payload_damage(row, "compressed content is not valid text") from error
     if text is None:
+        try:
+            identity = json.loads(row["identity"])
+        except (TypeError, ValueError, UnicodeError) as error:
+            raise notice_payload_damage(row, "indexed identity is not valid JSON") from error
+        if not isinstance(identity, dict):
+            raise notice_payload_damage(row, "indexed identity is not a JSON object")
         value = {"id": row["id"], "owner": row["owner"], "job": row["job"], "kind": row["kind"], "ts": row["ts"], "compacted": True}
-        value.update(json.loads(row["identity"]))
+        value.update(identity)
     else:
+        if not isinstance(text, str):
+            raise notice_payload_damage(row, "payload is not text")
         if hashlib.sha256(text.encode()).hexdigest() != row["payload_sha"]:
-            raise ValueError("notification payload integrity check failed")
-        value = json.loads(text)
-        if value.get("id") != row["id"] or value.get("owner") != row["owner"] or notice_identity(value) != row["identity"]:
-            raise ValueError("notification identity does not match its stored payload")
+            raise notice_payload_damage(row, "payload integrity check failed")
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError) as error:
+            raise notice_payload_damage(row, "payload is not valid JSON") from error
+        if not isinstance(value, dict):
+            raise notice_payload_damage(row, "payload is not a JSON object")
+        try:
+            identity = notice_identity(value)
+        except (TypeError, ValueError, AttributeError) as error:
+            raise notice_payload_damage(row, "payload identity is unreadable") from error
+        if value.get("id") != row["id"] or value.get("owner") != row["owner"] or identity != row["identity"]:
+            raise notice_payload_damage(row, "payload identity does not match its index")
     value.update(read=bool(row["read"]), seq=row["seq"], read_at=row["read_at"])
     return value
+
+
+def notice_damage(db, owner=None, include_compressed=True) -> list:
+    """Return damaged rows; pages skip compressed bodies unless explicitly requested."""
+    query, conditions, parameters = "SELECT * FROM notices", [], ()
+    if owner is not None:
+        conditions.append("owner=?")
+        parameters = (owner,)
+    if not include_compressed:
+        conditions.append("payload IS NOT NULL")
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    damaged = []
+    for row in db.execute(query + " ORDER BY seq", parameters):
+        try:
+            notice_payload(row)
+        except ValueError as error:
+            damaged.append({"owner": row["owner"], "id": row["id"], "error": str(error)})
+    return damaged
+
+
+def notice_damage_error(damaged) -> str:
+    return "; ".join(item["error"] for item in damaged)
 
 
 def notice_page(h: Path, owner: str, cursor=None, limit=100, mode=None, all_=False, ack=False, ack_ids=(), peek=False) -> dict:
@@ -2803,6 +3122,9 @@ def notice_page(h: Path, owner: str, cursor=None, limit=100, mode=None, all_=Fal
             position, ceiling = int(match[2]), int(match[3])
             if not 0 <= position <= ceiling <= high:
                 raise ValueError("notification snapshot is no longer available")
+        damage = notice_damage(db, owner, include_compressed=False)
+        if damage:
+            raise ValueError(notice_damage_error(damage))
         where, params = "owner=? AND seq>? AND seq<=?", [owner, position, ceiling]
         if not all_:
             where += " AND read=0"
@@ -2820,7 +3142,10 @@ def notice_page(h: Path, owner: str, cursor=None, limit=100, mode=None, all_=Fal
         requested = set(ack_ids)
         if requested:
             placeholders = ",".join("?" for _ in requested)
-            found = {r[0] for r in db.execute("SELECT id FROM notices WHERE owner=? AND id IN (" + placeholders + ")", (owner, *requested))}
+            found = set()
+            for row in db.execute("SELECT * FROM notices WHERE owner=? AND id IN (" + placeholders + ")", (owner, *requested)):
+                notice_payload(row)
+                found.add(row["id"])
             if found != requested:
                 raise ValueError("unknown notice ID for this owner")
         selected = requested | ({row["id"] for row in rows} if ack else set())
@@ -2923,8 +3248,9 @@ def maintain_notices(h: Path, action="status", apply=False, days=7, keep=1000, p
             if issues != ["ok"]:
                 raise ValueError("notification database integrity check failed")
             if deep:
-                for row in db.execute("SELECT * FROM notices ORDER BY seq"):
-                    notice_payload(row)
+                damage = notice_damage(db)
+                if damage:
+                    raise ValueError(notice_damage_error(damage))
             result.update(integrity="ok", deep=deep)
         elif action == "backup":
             output = Path(file).expanduser().resolve() if file else h / "notices/backups" / (uuid.uuid4().hex + ".sqlite3")
@@ -3175,7 +3501,14 @@ def cmd_continue(a) -> int:
         registry(h, "continue", meta, session=sid, mode="resume" if sid else "fresh")
     print(json.dumps({"job": a.job, "session_id": sid, "state": "queued",
                       "mode": "resume" if sid else "fresh",
-                      "follow": f"sw wait {a.job}"}, ensure_ascii=False))
+                      "follow": f"sw wait {a.job}",
+                      "wake": f"run_in_background: sw wait {a.job} --timeout 3600   # 后台 job 保持存活，主会话才能收到完成通知",
+                      "hint": "或直接加 --follow：阻塞到本轮结束再返回"},
+                     ensure_ascii=False), flush=True)
+    if getattr(a, "follow", False):
+        return cmd_wait(argparse.Namespace(home=getattr(a, "home", None),
+                                           jobs=[a.job],
+                                           timeout=getattr(a, "timeout", None)))
     return 0
 
 
@@ -3782,6 +4115,71 @@ def cmd_brief(a) -> int:
     return 0
 
 
+START_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+START_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _process_start_text(seconds) -> str:
+    """Render the same local-time shape as ``ps -o lstart=`` under LC_ALL=C."""
+    stamp = datetime.fromtimestamp(float(seconds))
+    return (f"{START_WEEKDAYS[stamp.weekday()]} {START_MONTHS[stamp.month - 1]} "
+            f"{stamp.day:2d} {stamp:%H:%M:%S %Y}")
+
+
+def _darwin_process_started(pid) -> str | None:
+    """Read the kernel start time when ps is unavailable (restricted sandboxes)."""
+    try:
+        import ctypes
+
+        class BsdInfo(ctypes.Structure):
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        info = BsdInfo()
+        size = ctypes.sizeof(info)
+        library = ctypes.CDLL(None, use_errno=True)
+        call = library.proc_pidinfo
+        call.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        call.restype = ctypes.c_int
+        if call(int(pid), 3, 0, ctypes.byref(info), size) != size or info.pbi_pid != int(pid):
+            return None
+        return _process_start_text(info.pbi_start_tvsec)
+    except (OSError, AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _linux_process_started(pid) -> str | None:
+    try:
+        fields = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
+        ticks = int(fields[19])
+        hz = os.sysconf("SC_CLK_TCK")
+        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        return _process_start_text(boot + ticks / hz)
+    except (OSError, IndexError, StopIteration, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _process_started_fallback(pid) -> str | None:
+    if sys.platform == "darwin":
+        return _darwin_process_started(pid)
+    if sys.platform.startswith("linux"):
+        return _linux_process_started(pid)
+    return None
+
+
 def process_started(pid) -> str | None:
     """记录 PID 的启动标识，用于识别已被系统复用的 PID。"""
     if not pid or os.name == "nt":
@@ -3790,9 +4188,9 @@ def process_started(pid) -> str | None:
         result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                                 capture_output=True, text=True, timeout=5,
                                 env={**os.environ, "LC_ALL": "C"})
-        return result.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
-        return None
+        return _process_started_fallback(pid)
+    return result.stdout.strip() or _process_started_fallback(pid)
 
 
 def check_worker_identity(meta: dict) -> None:
@@ -4307,14 +4705,28 @@ def patrol_tick(h: Path, stall: int) -> list[dict]:
                 rows.append({"ts": now(), "job": m["job"], "phase": "worker_recovered", "active": False, "recovery": recovered["recovered"]})
                 if not m.get("quality_uncertain") and not m.get("verification_pending") and not m.get("review_pending"):
                     emit_notice(h, d, m)
-        elif worker["state"] in ("orphan_active", "unknown", "interrupted"):
-            identity = [m["job"], "worker", worker["round"]]
-            put_notice(h, {"id": hashlib.sha256(canonical(identity).encode()).hexdigest()[:24], "ts": now(),
-                           "kind": "worker_interrupted", "job": m["job"], "owner": m.get("owner"), "round": worker["round"],
-                           "state": "worker_uncertain", "outcome": "unknown", "verdict": "unknown", "job_dir": str(d),
-                           "template": {"followup": f"[worker {m['job']}] worker 观察需要核对，先运行 sw recover {m['job']}，不要重复派发。"}})
-            rows.append({"ts": now(), "job": m["job"], "phase": "worker_uncertain", "active": worker["state"] != "interrupted", "reason": worker.get("reason")})
-            continue
+        else:
+            orphan = orphan_round_status(h, d, m, stall) if worker["state"] != "orphan_active" else None
+            if orphan and orphan["state"] == "orphan_round":
+                settled = settle_orphan_worker(h, d, stall)
+                if settled:
+                    m = load_meta(d)
+                    rows.append({"ts": now(), "job": m["job"], "phase": "orphan_round_settled",
+                                 "active": False, "recovery": settled["recovered"],
+                                 "round": settled["round"], "idle_s": settled.get("idle_s"),
+                                 "error": ORPHAN_WORKER_ERROR})
+                    continue
+                m = load_meta(d)
+                if m.get("state") not in ("running", "queued"):
+                    continue
+            if worker["state"] in ("orphan_active", "unknown", "interrupted"):
+                identity = [m["job"], "worker", worker["round"]]
+                put_notice(h, {"id": hashlib.sha256(canonical(identity).encode()).hexdigest()[:24], "ts": now(),
+                               "kind": "worker_interrupted", "job": m["job"], "owner": m.get("owner"), "round": worker["round"],
+                               "state": "worker_uncertain", "outcome": "unknown", "verdict": "unknown", "job_dir": str(d),
+                               "template": {"followup": f"[worker {m['job']}] worker 观察需要核对，先运行 sw recover {m['job']}，不要重复派发。"}})
+                rows.append({"ts": now(), "job": m["job"], "phase": "worker_uncertain", "active": worker["state"] != "interrupted", "reason": worker.get("reason")})
+                continue
         if m.get("verification_pid") or m.get("review_pending"):
             checks = [quality_status(h, d, m, kind) for kind in ("verify", "review")]
             if any(check["state"] == "ready_commit" for check in checks):
@@ -6324,15 +6736,13 @@ def action_process_state(process: dict) -> str:
             return state
         if service_alive(pid):
             return "gone"  # Verified reuse: never borrow that unrelated process/group.
-        if os.name != "nt" and process.get("pgid") == pid:
-            try:
-                os.killpg(pid, 0)
-                return "active"  # The leader exited but a gate descendant is still running.
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                return "unknown"
+        group = process_group_state(process.get("pgid"))
+        if group in ("active", "unknown"):
+            return group  # The leader exited but a descendant remains in its group.
         return "gone"
+    group = process_group_state(process.get("pgid"))
+    if group in ("active", "unknown"):
+        return group
     return "gone" if process.get("state") in ("exited", "not_started") else "unknown"
 
 
@@ -7514,6 +7924,9 @@ def main(argv: list[str]) -> int:
     sp.add_argument("job")
     sp.add_argument("message")
     sp.add_argument("--session-id", default=None)
+    sp.add_argument("--follow", action="store_true",
+                    help="阻塞到本轮 settle/verify 结束再返回；放进后台 bash job 时，主会话才能收到完成通知")
+    sp.add_argument("--timeout", type=int, default=None, help="--follow 的最长等待秒数，默认不超时")
 
     sp = add("recover", cmd_recover, "核对 worker/验收/审查中断；只恢复事实与凭据，不运行任务")
     sp.add_argument("job")

@@ -108,6 +108,8 @@ class Reliability(unittest.TestCase):
         executable.chmod(0o755)
         self.env = {**os.environ, "SW_HOME": str(self.h),
                     "PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", "")}
+        # Ambient session ownership must not redirect the CLI's default owner.
+        self.env.pop("DSH_SESSION_ID", None)
         # 只用于单元调用；CLI 的环境显式传入。
         self.addCleanup(patch.stopall)
         patch.object(sw, "CRED_FILE", self.base / "absent-credentials").start()
@@ -244,6 +246,17 @@ class Reliability(unittest.TestCase):
                         sw.cmd_continue(args)
                 import shutil
                 shutil.rmtree(d)
+
+    def test_cli_continue_follow_blocks_until_settle(self):
+        """--follow 必须阻塞到本轮 settle/verified，否则后台 job 提前退出、主会话收不到完成通知。"""
+        d = self.run_job("--verify", "true")
+        meta = sw.load_meta(d)
+        meta["review"] = {"verdict": "pass"}
+        sw.save_meta(d, meta)
+        p = self.cli("continue", d.name, "ok", "--follow", "--timeout", "20")
+        self.assertIn("verified", p.stdout)
+        self.assertEqual(sw.load_meta(d).get("state"), "verified")
+        self.assertEqual(len(sw.load_meta(d)["rounds"]), 2)
 
     def test_cli_continue_runs_fresh_gate_and_preserves_session(self):
         d = self.run_job("--verify", "echo ran >> calls.txt")
@@ -408,7 +421,17 @@ class Reliability(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_cancel_and_timeout_kill_term_resistant_descendants(self):
         def alive(pid):
-            p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            try:
+                p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            except (OSError, subprocess.SubprocessError):
+                # Restricted sandboxes can deny ps; signal 0 still proves liveness.
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+                return True
             return p.returncode == 0 and bool(p.stdout.strip()) and not p.stdout.strip().startswith("Z")
 
         for timeout in (0, 2):
@@ -780,9 +803,125 @@ class Reliability(unittest.TestCase):
         sw.put_notice(self.h, self.notice("one"))
         with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
             db.execute("UPDATE notices SET payload='{}'")
-        self.cli("inbox", "--ack", code=2)
-        self.cli("notices", "check", "--deep", code=2)
+        ack = self.cli("inbox", "--ack", "--owner", "main", code=2)
+        self.assertIn("one", ack.stderr)
+        self.assertIn("payload unreadable or damaged", ack.stderr)
+        inbox = self.cli("inbox", "--owner", "main", code=2)
+        self.assertIn("one", inbox.stderr)
+        self.assertIn("payload unreadable or damaged", inbox.stderr)
+        deep = self.cli("notices", "check", "--deep", code=2)
+        self.assertIn("one", deep.stderr)
+        self.assertIn("payload unreadable or damaged", deep.stderr)
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT read FROM notices WHERE id='one'").fetchone()[0], 0)
+        self.cli("notices", "check")
         self.assertEqual(sw.notice_stats(self.h)[0], 1)
+
+    def test_notice_damage_lists_every_bad_id_and_keeps_rows(self):
+        import sqlite3
+        for name in ("one", "two", "safe"):
+            sw.put_notice(self.h, self.notice(name))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}' WHERE id IN ('one','two')")
+        deep = self.cli("notices", "check", "--deep", code=2)
+        for name in ("one", "two"):
+            self.assertIn(name, deep.stderr)
+        self.assertNotIn("safe", deep.stderr)
+        ack = self.cli("inbox", "--ack", "--owner", "main", code=2)
+        for name in ("one", "two"):
+            self.assertIn(name, ack.stderr)
+        self.assertNotIn("safe", ack.stderr)
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices WHERE read=1").fetchone()[0], 0)
+        self.assertEqual(sw.notice_stats(self.h)[0], 3)
+        self.cli("notices", "check")
+
+    def test_notice_damage_read_and_outside_page_rows_are_not_silently_skipped(self):
+        import sqlite3
+        sw.put_notice(self.h, self.notice("read-damaged", read=True))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}' WHERE id='read-damaged'")
+        ack = self.cli("inbox", "--ack", "--owner", "main", code=2)
+        self.assertIn("read-damaged", ack.stderr)
+        self.assertIn("payload unreadable or damaged", ack.stderr)
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT read FROM notices WHERE id='read-damaged'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 1)
+
+        for name in ("one", "two", "three"):
+            sw.put_notice(self.h, self.notice(name, owner="cursor"))
+        first = sw.notice_page(self.h, "cursor", limit=1, all_=True)
+        self.assertEqual(first["notices"][0]["id"], "one")
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}' WHERE id='three'")
+        page = self.cli("inbox", "--owner", "cursor", "--cursor", first["cursor"],
+                        "--limit", "1", "--all", code=2)
+        self.assertIn("three", page.stderr)
+        self.assertIn("payload unreadable or damaged", page.stderr)
+
+    def test_notice_damage_keeps_owner_isolation_and_default_owner(self):
+        import sqlite3
+        sw.put_notice(self.h, self.notice("a1", owner="alice"))
+        sw.put_notice(self.h, self.notice("b1", owner="bob"))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}' WHERE id='b1'")
+        clean = self.cli("inbox", "--owner", "alice")
+        self.assertEqual([row["id"] for row in json.loads(clean.stdout)["notices"]], ["a1"])
+        self.cli("inbox", "--owner", "alice", "--ack")
+        self.assertEqual(sw.notice_stats(self.h)[1], {"bob": 1})
+        damaged = self.cli("inbox", "--owner", "bob", code=2)
+        self.assertIn("b1", damaged.stderr)
+        self.assertNotIn("a1", damaged.stderr)
+        self.env["DSH_SESSION_ID"] = "bob"
+        default = self.cli("inbox", "--ack", code=2)
+        self.assertIn("b1", default.stderr)
+        self.assertEqual(sw.notice_stats(self.h)[1], {"bob": 1})
+
+    def test_notice_deep_check_lists_more_than_twenty_damaged_ids(self):
+        import sqlite3
+        names = ["bad-" + str(n) for n in range(25)]
+        for name in names:
+            sw.put_notice(self.h, self.notice(name))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload='{}'")
+        deep = self.cli("notices", "check", "--deep", code=2)
+        for name in names:
+            self.assertIn(name, deep.stderr)
+        self.assertNotIn("more damaged notices", deep.stderr)
+        self.assertEqual(sw.maintain_notices(self.h)["after"]["total"], 25)
+
+    def test_notice_compressed_payload_damage_is_reported_with_identity(self):
+        import gzip
+        import sqlite3
+        for name in ("packed-bad", "packed-huge"):
+            sw.put_notice(self.h, self.notice(name, owner=name))
+        bad = gzip.compress(b"x")[:10] + b"garbage"
+        huge = gzip.compress(b"x" * (sw.NOTICE_MAX_BYTES + 1))
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            db.execute("UPDATE notices SET payload=NULL,packed=? WHERE id='packed-bad'", (bad,))
+            db.execute("UPDATE notices SET payload=NULL,packed=? WHERE id='packed-huge'", (huge,))
+        ack = self.cli("inbox", "--ack", "--owner", "packed-bad", code=2)
+        self.assertIn("packed-bad", ack.stderr)
+        self.assertIn("payload unreadable or damaged", ack.stderr)
+        ack = self.cli("inbox", "--ack", "--owner", "packed-huge", code=2)
+        self.assertIn("packed-huge", ack.stderr)
+        self.assertIn("payload unreadable or damaged", ack.stderr)
+        deep = self.cli("notices", "check", "--deep", code=2)
+        for name in ("packed-bad", "packed-huge"):
+            self.assertIn(name, deep.stderr)
+        self.assertIn("payload unreadable or damaged", deep.stderr)
+        with sqlite3.connect(str(self.h / "notices/index.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notices WHERE read=1").fetchone()[0], 0)
+        self.assertEqual(sw.notice_stats(self.h)[0], 2)
+
+    def test_process_start_fallback_uses_ps_compatible_text(self):
+        with patch.object(sw.subprocess, "run", side_effect=PermissionError("ps denied")):
+            started = sw.process_started(os.getpid())
+        self.assertRegex(started or "", r"^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] "
+                                        r"[0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$")
+        self.assertNotIn("start:", started or "")
 
     def test_notice_schema_commit_before_marker_can_be_reopened(self):
         original = sw.write_atomic

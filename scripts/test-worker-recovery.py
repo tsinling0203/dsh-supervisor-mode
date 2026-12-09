@@ -9,9 +9,11 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -72,6 +74,324 @@ class WorkerRecovery(unittest.TestCase):
     def release(self, d):
         (self.cwd / 'worker.release').touch()
         self.wait(lambda: sw.worker_status(self.h, d, sw.load_meta(d))['state'] == 'ready_commit')
+
+    def age(self, d, seconds=7200):
+        old = time.time() - seconds
+        stamp = datetime.fromtimestamp(old).astimezone().isoformat(timespec='seconds')
+        meta = sw.load_meta(d)
+        meta['updated'] = stamp
+        meta['started'] = stamp
+        if meta.get('rounds'):
+            meta['rounds'][-1]['started'] = stamp
+        sw.write_atomic(d / 'meta.json', json.dumps(meta, ensure_ascii=False, indent=2))
+        paths = [d, d / 'meta.json', *d.glob('r*'), *d.glob('r*/events.jsonl')]
+        for path in paths:
+            try:
+                os.utime(path, (old, old))
+            except OSError:
+                pass
+
+    def continue_lost(self, job):
+        self.cli('run', 'counter', '--job', job, '--cwd', str(self.cwd), '--agent', 'dsh',
+                 '--verify', 'true', '--quiet')
+        d = self.h / 'jobs' / job
+        self.start('continue', job, 'orphan')
+        self.wait(lambda: (self.cwd / 'worker.ready').exists())
+        self.wait(lambda: len(sw.load_meta(d).get('rounds') or []) == 2)
+        meta = sw.load_meta(d)
+        self.assertEqual(meta['rounds'][-1]['kind'], 'continue')
+        self.assertIsNone(meta['rounds'][-1]['exit'])
+        watcher = meta.get('watcher_pid') or meta.get('launcher_pid')
+        if watcher:
+            try:
+                os.kill(watcher, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process = sw.load_json(d / 'r2/process.json') or {}
+        leader = meta.get('pid') or process.get('pid')
+        if leader:
+            try:
+                os.killpg(leader, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(leader, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        engine = sw.load_json(d / 'r2/engine.json') or {}
+        if engine.get('pid') and sw.job_alive(engine['pid']):
+            try:
+                os.kill(engine['pid'], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.wait(lambda: not any(sw.job_alive(sw.load_meta(d).get(key))
+                                  for key in ('pid', 'watcher_pid', 'launcher_pid')))
+        self.age(d)
+        return d
+
+    def registry(self, job):
+        path = self.h / 'registry.jsonl'
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+        return [row for row in rows if row.get('job') == job]
+
+    def notices(self, job):
+        return [row for row in self.cli('inbox', '--all')['notices'] if row.get('job') == job]
+
+    def test_continue_round_lost_supervisor_settles_unknown_and_keeps_exit_null(self):
+        d = self.continue_lost('continue-lost')
+        result = self.cli('recover', d.name, '--apply')
+        self.assertEqual(self.worker(result)['recovered'], 'orphan_round_settled')
+        meta = sw.load_meta(d)
+        self.assertEqual(meta['state'], 'settled')
+        self.assertEqual(meta['outcome'], 'unknown')
+        self.assertFalse(meta.get('worker_pending'))
+        self.assertFalse(meta.get('quality_uncertain'))
+        self.assertEqual(len(meta['rounds']), 2)
+        rec = meta['rounds'][-1]
+        self.assertIsNone(rec['exit'])
+        self.assertEqual(rec['outcome'], 'unknown')
+        self.assertEqual(rec['error'], sw.ORPHAN_WORKER_ERROR)
+        settles = [row for row in self.registry(d.name)
+                   if row.get('event') == 'settle' and row.get('round') == 2]
+        self.assertEqual(len(settles), 1)
+        self.assertEqual(settles[0]['reason'], 'orphan_round')
+        self.assertIsNone(settles[0]['exit'])
+        self.assertEqual(len([row for row in self.notices(d.name)
+                              if row.get('kind') == 'job_settled' and row.get('round') == 2]), 1)
+        self.assertEqual((self.cwd / 'runs.txt').read_text(), '3')
+
+        again = self.cli('recover', d.name, '--apply')
+        self.assertFalse(self.worker(again).get('recovered'))
+        self.assertEqual(len([row for row in self.registry(d.name)
+                              if row.get('event') == 'settle' and row.get('round') == 2]), 1)
+        self.assertEqual(len([row for row in self.notices(d.name)
+                              if row.get('kind') == 'job_settled' and row.get('round') == 2]), 1)
+        self.assertEqual((self.cwd / 'runs.txt').read_text(), '3')
+
+        ps = next(row for row in self.cli('ps', '--json') if row['job'] == d.name)
+        self.assertEqual(ps['state'], 'settled')
+        self.assertNotIn(d.name, [row['job'] for row in self.cli('list', '--state', 'running')])
+        self.assertEqual(self.cli('brief', d.name, '--json')['state'], 'settled')
+        with contextlib.redirect_stdout(io.StringIO()):
+            sw.cmd_dashboard(types.SimpleNamespace(home=str(self.h), out=None, refresh=2, limit=60,
+                                                   log_lines=10, serve=False, open=False))
+        self.assertNotIn('data-state="running"', (self.h / 'dashboard.html').read_text())
+
+        verdict = self.cli('verify', d.name)
+        self.assertEqual(verdict['verdict'], 'pass')
+        self.assertEqual(sw.load_meta(d)['state'], 'settled')
+        self.assertEqual(sw.load_meta(d)['outcome'], 'unknown')
+        self.cli('inbox', '--ack')
+        self.cli('prune', '--days', '0')
+        self.assertFalse(d.exists())
+
+    def test_patrol_settles_the_same_lost_round_once_and_recover_does_not_republish(self):
+        d = self.continue_lost('patrol-lost')
+        rows = sw.patrol_tick(self.h, 600)
+        settled = [row for row in rows if row.get('job') == d.name and row.get('phase') == 'orphan_round_settled']
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(settled[0]['round'], 2)
+        meta = sw.load_meta(d)
+        self.assertEqual(meta['state'], 'settled')
+        self.assertEqual(meta['outcome'], 'unknown')
+        self.assertIsNone(meta['rounds'][-1]['exit'])
+        self.assertEqual(meta['rounds'][-1]['error'], sw.ORPHAN_WORKER_ERROR)
+        self.assertEqual(len([row for row in self.registry(d.name)
+                              if row.get('event') == 'settle' and row.get('round') == 2]), 1)
+        self.assertEqual(len([row for row in self.notices(d.name)
+                              if row.get('kind') == 'job_settled' and row.get('round') == 2]), 1)
+        result = self.cli('recover', d.name, '--apply')
+        self.assertFalse(self.worker(result).get('recovered'))
+        sw.patrol_tick(self.h, 600)
+        self.assertEqual(len([row for row in self.registry(d.name)
+                              if row.get('event') == 'settle' and row.get('round') == 2]), 1)
+        self.assertEqual(len([row for row in self.notices(d.name)
+                              if row.get('kind') == 'job_settled' and row.get('round') == 2]), 1)
+        self.assertEqual((self.cwd / 'runs.txt').read_text(), '3')
+
+    def test_pid_reuse_and_live_matching_identity_never_change_the_round(self):
+        job = 'reuse'
+        self.cli('run', 'counter', '--job', job, '--cwd', str(self.cwd), '--agent', 'dsh',
+                 '--verify', 'true', '--quiet')
+        d = self.h / 'jobs' / job
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+        self.children.append(unrelated)
+        actual = sw.process_started(unrelated.pid)
+        meta = sw.load_meta(d)
+        n = len(meta['rounds']) + 1
+        (d / f'r{n}').mkdir()
+        meta['rounds'].append({'n': n, 'kind': 'continue', 'task': 'lost', 'dir': str(d / f'r{n}'),
+                               'started': sw.now(), 'exit': None})
+        meta.update(state='running', outcome=None, pid=unrelated.pid, pgid=unrelated.pid,
+                    process_started='a different process start', watcher_pid=None, launcher_pid=None)
+        meta.pop('watcher_started', None)
+        meta.pop('launcher_started', None)
+        sw.write_atomic(d / 'meta.json', json.dumps(meta, ensure_ascii=False, indent=2))
+        self.age(d)
+
+        result = self.cli('recover', d.name, '--apply', code=3)
+        self.assertEqual(self.worker(result)['state'], 'unknown')
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+        self.assertIsNone(unrelated.poll())
+        sw.patrol_tick(self.h, 0)
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+
+        meta = sw.load_meta(d)
+        meta['process_started'] = actual
+        sw.write_atomic(d / 'meta.json', json.dumps(meta, ensure_ascii=False, indent=2))
+        sw.patrol_tick(self.h, 0)
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+        self.assertIsNone(unrelated.poll())
+
+    def test_concurrent_orphan_recovery_settles_once_without_a_model_round(self):
+        d = self.continue_lost('double-recover')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.cli('recover', d.name, '--apply'), range(2)))
+        self.assertEqual(sum(bool(self.worker(result).get('recovered')) for result in results), 1)
+        self.assertEqual((self.cwd / 'runs.txt').read_text(), '3')
+        self.assertEqual(len(sw.load_meta(d)['rounds']), 2)
+        self.assertEqual(sw.load_meta(d)['state'], 'settled')
+        self.assertEqual(sw.load_meta(d)['outcome'], 'unknown')
+        self.assertEqual(len([row for row in self.registry(d.name)
+                              if row.get('event') == 'settle' and row.get('round') == 2]), 1)
+        self.assertEqual(len([row for row in self.notices(d.name)
+                              if row.get('kind') == 'job_settled' and row.get('round') == 2]), 1)
+
+    def test_existing_exit_and_live_gate_are_never_orphaned(self):
+        job = 'existing-exit'
+        self.cli('run', 'counter', '--job', job, '--cwd', str(self.cwd), '--agent', 'dsh',
+                 '--verify', 'true', '--quiet')
+        d = self.h / 'jobs' / job
+        meta = sw.load_meta(d)
+        n = len(meta['rounds']) + 1
+        (d / f'r{n}').mkdir()
+        meta['rounds'].append({'n': n, 'kind': 'continue', 'task': 'lost', 'dir': str(d / f'r{n}'),
+                               'started': sw.now(), 'exit': 0})
+        meta.update(state='running', outcome=None, pid=99999999, pgid=99999999,
+                    process_started='gone', watcher_pid=None, launcher_pid=None)
+        sw.write_atomic(d / 'meta.json', json.dumps(meta, ensure_ascii=False, indent=2))
+        self.age(d)
+        self.cli('recover', d.name, '--apply', '--ack-uncertain', code=3)
+        sw.patrol_tick(self.h, 0)
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        self.assertEqual(sw.load_meta(d)['rounds'][-1]['exit'], 0)
+        self.assertEqual([row for row in self.registry(d.name)
+                          if row.get('event') == 'settle' and row.get('round') == n], [])
+
+        gate = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+        self.children.append(gate)
+        meta = sw.load_meta(d)
+        meta['rounds'][-1]['exit'] = None
+        meta.update(pid=99999998, process_started='gone', verification_pid=gate.pid)
+        sw.write_atomic(d / 'meta.json', json.dumps(meta, ensure_ascii=False, indent=2))
+        self.age(d)
+        status = self.cli('recover', d.name, '--apply', code=3)
+        self.assertFalse(status['applied'])
+        sw.patrol_tick(self.h, 0)
+        current = sw.load_meta(d)
+        self.assertEqual(current['state'], 'running')
+        self.assertIsNone(current['rounds'][-1]['exit'])
+        self.assertIsNone(gate.poll())
+        self.assertEqual([row for row in self.registry(d.name)
+                          if row.get('event') == 'settle' and row.get('round') == n], [])
+
+    def test_live_process_group_descendant_prevents_orphan_settlement(self):
+        d = self.continue_lost('group-alive')
+        pidfile = self.root / 'group-child.pid'
+        code = ("import pathlib,subprocess,sys;"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+                "pathlib.Path(sys.argv[1]).write_text(str(p.pid))")
+        leader = subprocess.Popen([sys.executable, '-c', code, str(pidfile)], start_new_session=True)
+        try:
+            leader.wait(timeout=5)
+            self.wait(lambda: pidfile.exists())
+            descendant = int(pidfile.read_text())
+            meta = sw.load_meta(d)
+            meta.update(state='running', outcome=None, pid=leader.pid, pgid=leader.pid,
+                        process_started='gone', watcher_pid=None, watcher_started=None,
+                        launcher_pid=None, launcher_started=None)
+            record = {'v': 1, 'id': 'group-witness', 'pid': leader.pid, 'pgid': leader.pid,
+                      'process_started': 'gone', 'state': 'running', 'cwd': str(self.cwd)}
+            sw.write_atomic(d / 'r2/process.json', sw.canonical(record))
+            sw.write_atomic(d / 'r2/engine.json', sw.canonical(record))
+            sw.save_meta(d, meta)
+            self.age(d)
+            self.assertTrue(sw.service_alive(descendant))
+            blocked = self.cli('recover', d.name, '--apply', code=3)
+            self.assertEqual(self.worker(blocked)['state'], 'orphan_active')
+            self.assertEqual(sw.load_meta(d)['state'], 'running')
+            self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+            rows = sw.patrol_tick(self.h, 0)
+            self.assertFalse([row for row in rows if row.get('job') == d.name
+                              and row.get('phase') == 'orphan_round_settled'])
+            self.assertEqual(sw.load_meta(d)['state'], 'running')
+            self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+
+            os.killpg(leader.pid, signal.SIGKILL)
+            self.wait(lambda: not sw.job_alive(descendant))
+            self.age(d)
+            result = self.cli('recover', d.name, '--apply')
+            self.assertEqual(self.worker(result)['recovered'], 'orphan_round_settled')
+            settled = sw.load_meta(d)
+            self.assertEqual(settled['state'], 'settled')
+            self.assertEqual(settled['outcome'], 'unknown')
+            self.assertIsNone(settled['rounds'][-1]['exit'])
+        finally:
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_queue_pending_and_held_rounds_are_not_orphaned(self):
+        for admission in ('pending', 'held'):
+            with self.subTest(admission=admission):
+                d = self.continue_lost('held-' + admission)
+                meta = sw.load_meta(d)
+                meta.update(state='queued', outcome=None, pid=None, pgid=None, process_started=None,
+                            watcher_pid=None, watcher_started=None,
+                            launcher_pid=None, launcher_started=None)
+                meta['queue'] = {'admission': admission, 'batch': 'test', 'sequence': 1,
+                                 'attempts': 0, 'needs_setup': False, 'depends_on': []}
+                for name in ('process.json', 'engine.json'):
+                    path = d / 'r2' / name
+                    if path.exists():
+                        path.unlink()
+                sw.save_meta(d, meta)
+                self.age(d)
+                rows = sw.patrol_tick(self.h, 0)
+                self.assertFalse([row for row in rows if row.get('job') == d.name
+                                  and row.get('phase') == 'orphan_round_settled'])
+                current = sw.load_meta(d)
+                self.assertEqual(current['state'], 'queued')
+                self.assertIsNone(current['rounds'][-1]['exit'])
+                result = self.cli('recover', d.name, '--apply', code=3)
+                self.assertFalse(self.worker(result).get('recovered'))
+                self.assertEqual(sw.load_meta(d)['state'], 'queued')
+                self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
+
+    def test_non_continue_round_is_not_orphaned(self):
+        d = self.continue_lost('plain-run')
+        meta = sw.load_meta(d)
+        meta['rounds'][-1]['kind'] = 'run'
+        meta.update(state='running', outcome=None, pid=None, pgid=None, process_started=None,
+                    watcher_pid=None, watcher_started=None,
+                    launcher_pid=None, launcher_started=None)
+        for name in ('process.json', 'engine.json'):
+            path = d / 'r2' / name
+            if path.exists():
+                path.unlink()
+        sw.save_meta(d, meta)
+        self.age(d)
+        rows = sw.patrol_tick(self.h, 0)
+        self.assertFalse([row for row in rows if row.get('job') == d.name
+                          and row.get('phase') == 'orphan_round_settled'])
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        result = self.cli('recover', d.name, '--apply', code=3)
+        self.assertFalse(self.worker(result).get('recovered'))
+        self.assertEqual(sw.load_meta(d)['state'], 'running')
+        self.assertIsNone(sw.load_meta(d)['rounds'][-1]['exit'])
 
     def test_live_orphan_keeps_execution_then_recovers_native_exit_and_gate_only(self):
         d, parent, meta = self.launch()

@@ -66,6 +66,12 @@ Each round adds `worker-intent.json`, `supervision.json`, `process.json`, `engin
 
 `worker-recovery.json` retains previous state and reason; execution evidence is backed up before changes. Patrol emits stable-ID `worker_interrupted` local alerts. Reap only reconciles verified facts, never guesses stalled from disappearance alone.
 
+### Orphaned continue rounds
+
+`continue` clears the previous round's process identities before starting a new supervisor. If the whole supervisor group is killed by the OS between those steps, no role may write a settlement and the job can stay `queued` / `running` forever. `patrol` and `recover --apply` now share one deterministic rule: only a current `kind=continue` round that is not waiting in queue `pending` / `held`, has `exit=null`, has every recorded `pid` / `watcher_pid` / `launcher_pid`, `meta.pgid` and round-level `process.json` / `engine.json` process identity and process group absent or exited, and has outlived the configurable `patrol.stall` lease settles as `state=settled`, `outcome=unknown`.
+
+No exit code is invented: the round keeps `exit=null` and receives `error="supervisor lost before the round finished"`, `orphan-round.json`, one registry `settle` event and one completion notice. The decision is rechecked under the job lock, so repeated patrol/recover calls and concurrent recoveries publish the fact only once, add no model round and never rerun business work. A real exit, `orphan_active`, a live matching PID or live group descendant, an active gate/review, or a reused PID/group with unconfirmed start identity is left untouched. Queue `pending` / `held` rounds keep waiting for admission instead of being settled as orphans. After settlement `ps` / `list` / `brief` / dashboard no longer show running, and `prune` can clean the job once notices are acknowledged; `verify` may still run the explicit gate path while the worker conclusion remains unknown.
+
 Reconstruction streams events with a 1 MiB per-event limit and 8 MiB final-response limit. Oversize, damaged or mismatched data retains raw files and an uncertain result, separately preserving any observed exit. Legacy records with trusted exits/results can recover; missing old exit facts cannot be inferred.
 
 ## Evidence

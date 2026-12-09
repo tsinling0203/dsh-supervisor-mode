@@ -76,6 +76,12 @@ worker 从启动时就有独立退出观察进程。外层 CLI 消失后，观�
 
 `worker-recovery.json` 保存恢复前状态与原因；原执行记录先备份到 `execution-before-recovery.json`。巡检用稳定 ID 的 `worker_interrupted` 本地告警提示检查。`reap` 只补交可核实事实，不再把“进程不见了”直接改成 stalled。
 
+### 孤儿 continue 轮
+
+`continue` 会先清空上一轮的进程身份再启动新监督进程；如果整个监督进程组在启动前后被系统杀掉，可能没有角色来得及写 settle，任务会永久停在 `queued` / `running`。现在 `patrol` 与 `recover --apply` 使用同一套确定性判定：仅当前轮 `kind=continue`、不处于 queue `pending` / `held`、`exit` 仍为 `null`，且 `pid` / `watcher_pid` / `launcher_pid`、`meta.pgid` 以及轮次内 `process.json` / `engine.json` 的 PID 和进程组全部缺失或已退出，并超过 `patrol.stall` 租约窗口时，落定为 `state=settled`、`outcome=unknown`。
+
+落定不臆造退出码：该轮 `exit` 保持 `null`，只写入 `error="supervisor lost before the round finished"`、`orphan-round.json`、一条 registry `settle` 事件和一条完成通知。判定在任务锁内复核，重复巡检 / 恢复或并发两个 `recover` 只发布一次事实；不会新增模型轮次，也不会自动重跑业务。存在真实退出、`orphan_active`、仍存活的匹配 PID 或同组后代、正在运行的 gate / 审查，或 PID / 进程组已复用、启动标识不可确认时，一律不改判。queue `pending` / `held` 的轮次继续等待准入，不会按孤儿落定。落定后 `ps` / `list` / `brief` / dashboard 不再显示 running，`prune` 可在通知确认后正常清理；`verify` 仍可按显式复验路径重新运行 gate，worker 结论保持 unknown。
+
 事件按流读取：单条 JSON 事件上限 1 MiB，重建的最终答复上限 8 MiB。越限、格式损坏或校验失败保留原始文件，结果保持不确定；已经观察到的真实退出码仍单独保留。旧记录已有可信退出与结果时支持恢复；没有原始退出事实的旧记录不能反推成功。
 
 ## 证据
