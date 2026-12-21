@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — 2026-12-10
+
+- 监督模式 persona 增补「心跳必须自己挂上」：任务预计 >15 分钟时必须在同一回合 `schedule_create(target=this_session)` 定时投 `sw brief <job>`，任务收尾后删除；并写明 `sw` 只写 `notices/` 收件箱、**不能唤醒会话**，健康推进期间 `sw inbox` 恒为空（patrol 仅在停滞 / 进程退出时写 notice）。原因：persona 原文只有「怎么读进度」（`sw brief` / `sw inbox`），没有「多久读一次」，长任务派发后会话静默，只能等用户发问；该兜底此前只写在 `skills/supervisor-worker/SKILL.md`，未加载该 skill 时规则丢失。
+
 ## Unreleased — 2026-12-09
 
 - `sw continue` 新增 `--follow` / `--timeout`：默认行为不变（spawn 后立即返回，供面板与 hooks 调用），显式加 `--follow` 时阻塞到本轮 settle / verify 再返回。原因：`continue` 的调用方多为主会话的后台 bash job，进程立即退出后主会话收不到完成通知，通知只落在 `sw inbox` 里静默堆积；`--follow` 让后台 job 保持存活，恢复执行侧与监督会话之间的完成唤醒链路。queued 输出同时新增 `wake` 与 `hint` 提示。

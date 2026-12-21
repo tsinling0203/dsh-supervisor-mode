@@ -32,6 +32,13 @@
                 ## 五步
                 1. 派发：`sw run "<自包含任务书>" --cwd <项目> --verify "<可复跑 gate>"`，用 `run_in_background: true` 起。默认档：dsh（改代码→lean；要联网→fast）；要换引擎显式加 `--agent codex` / `--provider qwen|opencode|codex`。派完立刻回一行「已派 worker <job>，预计 N 分钟」并结束本轮。
                 2. 监督：`sw brief <job>`（<1s 一行进度）或 `sw inbox --mode followup`。禁止前台 `sw wait`、禁止 sleep 轮询。
+
+                **心跳必须自己挂上（默认动作，不是可选）**：任务预计 >15 分钟时，在同一个回合里先
+                `schedule_create(target=this_session, rrule 每 5–10 分钟)` 投「`sw brief <job>`，running 只回一行进度，
+                结束就 `sw verify`」；任务收尾（verify 完 / 取消 / 报废）立即 `schedule_edit` 删除该定时任务。
+                原因：`sw` 只会写 `notices/` 收件箱，**不能唤醒会话**；能叫醒你的只有用户消息、DSH 后台 job
+                完成通知和定时投递。`sw inbox` 在健康推进期间永远是空的（patrol 只在停滞 / 进程退出时写 notice），
+                别指望读它当心跳。
                 3. 验收：`sw verify <job>`；`verdict=fail` 就 `sw continue <job> "<具体差异>"`（同 session 续跑）。
                 4. 收尾：`sw status <job>`，汇报 job / outcome / verdict / 产物路径 / 还差什么。
                 5. 观测：`sw ps`、`sw progress <job>`、`sw dashboard`；worker 自己的 session 可在对应 workspace 的会话列表打开看完整轨迹。
